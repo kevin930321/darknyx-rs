@@ -1,0 +1,2052 @@
+use crate::safety::labels::{
+    is_suppressed, public_label, SafetyRatingBadge, INTERNAL_ONLY_CATEGORIES, VALID_CATEGORIES,
+    VALID_ENTITY_TYPES,
+};
+use crate::safety::redact::{hash_email, redact};
+use crate::search::semantic::{cosine_similarity, decode_embedding, embed_text, encode_embedding};
+use crate::search::tantivy_store::{IndexedPageDoc, TantivyStore};
+use anyhow::{Context, Result};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use chrono::{DateTime, Duration, Utc};
+use once_cell::sync::Lazy;
+use rand::RngCore;
+use regex::Regex;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+const SCHEMA_SQL: &str = include_str!("schema.sql");
+
+static STRICT_EMAIL_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^[a-zA-Z0-9_.+-]{1,64}@[a-zA-Z0-9-]{1,63}(\.[a-zA-Z0-9-]{1,63})+$").unwrap()
+});
+static CLONE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(?:^|\s)clone:(\S*)").unwrap());
+static CLONE_CODE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[0-9a-f]{16}$").unwrap());
+
+#[derive(Clone)]
+pub struct Db {
+    conn: Arc<Mutex<Connection>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MirrorLink {
+    pub domain: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchHit {
+    pub url: String,
+    pub domain: String,
+    pub title: String,
+    pub snippet: String,
+    pub content_category: String,
+    pub language: String,
+    pub published_at: String,
+    pub crawled_at: String,
+    pub safety_rating: SafetyRatingBadge,
+    pub is_up: bool,
+    pub last_seen_at: String,
+    pub preview_description: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mirrors: Vec<MirrorLink>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DomainRaw {
+    pub host: String,
+    pub title: String,
+    pub raw_safety_rating: String,
+    pub first_seen_at: String,
+    pub last_seen_at: String,
+    pub is_up: bool,
+    pub page_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClusterCategoryCount {
+    pub category: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClusterSummary {
+    pub id: String,
+    pub pages: usize,
+    pub hosts: usize,
+    pub title: String,
+    pub categories: Vec<ClusterCategoryCount>,
+    pub safety: BTreeMap<String, usize>,
+    pub last_crawled: String,
+    pub language: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RansomwareVictim {
+    pub id: i64,
+    pub group_name: String,
+    pub victim_name: String,
+    pub discovered_at: String,
+    pub description: String,
+    pub link: String,
+    pub magnet: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GroupCount {
+    pub group_name: String,
+    pub victim_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TelegramChannelInfo {
+    pub channel: String,
+    pub post_count: usize,
+    pub latest_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TelegramPost {
+    pub id: i64,
+    pub channel: String,
+    pub posted_at: String,
+    pub older: bool,
+    pub url: Option<String>,
+    pub snippet: String,
+    pub lang: Option<String>,
+    pub translation: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MarketplaceTrend {
+    pub domain: String,
+    pub currency: String,
+    pub count: usize,
+    pub avg_price: f64,
+    pub min_price: f64,
+    pub max_price: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SiteReport {
+    pub id: i64,
+    pub host: String,
+    pub reason: String,
+    pub status: String,
+    pub reported_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution_note: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WatchlistRow {
+    pub id: i64,
+    pub keyword: String,
+    pub webhook_url: String,
+    pub unsubscribe_token: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingVerification {
+    pub id: i64,
+    pub host: String,
+    pub token: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertEntity {
+    pub entity_type: String,
+    pub entity_value: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertPrice {
+    pub currency: String,
+    pub amount: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertPageInput {
+    pub url: String,
+    pub domain: String,
+    pub title: String,
+    pub body_text: String,
+    pub content_category: String,
+    pub language: String,
+    pub safety_rating: String,
+    pub dup_group: Option<String>,
+    pub mirrors: Vec<MirrorLink>,
+    pub keywords: Vec<String>,
+    pub entities: Vec<UpsertEntity>,
+    pub email_hashes: Vec<String>,
+    pub prices: Vec<UpsertPrice>,
+    pub discovery_status: String,
+}
+
+fn random_token(num_bytes: usize) -> String {
+    let mut buf = vec![0u8; num_bytes];
+    rand::thread_rng().fill_bytes(&mut buf);
+    URL_SAFE_NO_PAD.encode(buf)
+}
+
+fn random_hex(num_bytes: usize) -> String {
+    let mut buf = vec![0u8; num_bytes];
+    rand::thread_rng().fill_bytes(&mut buf);
+    hex::encode(buf)
+}
+
+fn now_iso() -> String {
+    Utc::now().to_rfc3339()
+}
+
+fn split_clone_query(q: Option<&str>) -> (Option<String>, String, Option<String>) {
+    let Some(raw) = q else {
+        return (None, String::new(), None);
+    };
+    let Some(caps) = CLONE_RE.captures(raw) else {
+        return (None, raw.to_string(), None);
+    };
+    let full = caps.get(0).unwrap();
+    let code = caps[1].to_lowercase();
+    if !CLONE_CODE_RE.is_match(&code) {
+        return (
+            None,
+            raw.to_string(),
+            Some("clone: needs the 16-character code from the Clone clusters list".to_string()),
+        );
+    }
+    let rest = format!("{} {}", &raw[..full.start()], &raw[full.end()..])
+        .trim()
+        .to_string();
+    (Some(code), rest, None)
+}
+
+fn highlight_terms(text: &str, terms: &[String]) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(260).collect();
+    let snippet = if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    };
+    let mut out = redact(&snippet);
+    for t in terms {
+        if t.len() < 2 {
+            continue;
+        }
+        let escaped = regex::escape(t);
+        if let Ok(re) = Regex::new(&format!("(?i)({escaped})")) {
+            out = re.replace_all(&out, "<em>$1</em>").into_owned();
+        }
+    }
+    out
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("failed to open SQLite database at {}", path.display()))?;
+        Self::init_conn(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::init_conn(conn)
+    }
+
+    fn init_conn(conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn is_empty(&self) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM domains", [], |r| r.get(0))?;
+        Ok(count == 0)
+    }
+
+    pub fn suppressed_hosts(&self) -> Result<HashSet<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT host, safety_rating FROM domains")?;
+        let mut set = HashSet::new();
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (host, rating) = row?;
+            if is_suppressed(Some(&rating)) {
+                set.insert(host);
+            }
+        }
+        Ok(set)
+    }
+
+    pub fn rebuild_tantivy_from_db(&self, tantivy: &TantivyStore) -> Result<usize> {
+        let docs = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT id, url, domain, title, body_text, content_category, language, dup_group, keywords_json FROM pages",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let kw_json: String = r.get(8)?;
+                let kws: Vec<String> = serde_json::from_str(&kw_json).unwrap_or_default();
+                Ok(IndexedPageDoc {
+                    page_id: r.get::<_, i64>(0)? as u64,
+                    url: r.get(1)?,
+                    domain: r.get(2)?,
+                    title: r.get(3)?,
+                    body_text: r.get(4)?,
+                    content_category: r.get(5)?,
+                    language: r.get(6)?,
+                    dup_group: r.get(7)?,
+                    keywords: kws.join(" "),
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let n = docs.len();
+        tantivy.upsert_batch(&docs)?;
+        Ok(n)
+    }
+
+    pub fn get_stats(&self) -> Result<Value> {
+        let conn = self.conn.lock().unwrap();
+        let mut domain_count = 0_usize;
+        let mut rating_counts: HashMap<String, usize> = HashMap::new();
+        let mut verified = 0_usize;
+        let mut pending = 0_usize;
+        let mut dead = 0_usize;
+
+        {
+            let mut stmt = conn.prepare("SELECT safety_rating, discovery_status, is_up FROM domains")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (rating, disc, is_up) = row?;
+                if is_suppressed(Some(&rating)) {
+                    continue;
+                }
+                domain_count += 1;
+                *rating_counts.entry(rating).or_insert(0) += 1;
+                if is_up == 0 || disc == "dead" {
+                    dead += 1;
+                } else if disc == "pending" {
+                    pending += 1;
+                } else {
+                    verified += 1;
+                }
+            }
+        }
+
+        let mut page_count = 0_usize;
+        let mut category_counts: HashMap<String, usize> = HashMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT p.content_category, d.safety_rating FROM pages p JOIN domains d ON d.host = p.domain",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (cat, rating) = row?;
+                if is_suppressed(Some(&rating)) {
+                    continue;
+                }
+                page_count += 1;
+                if !cat.is_empty() && !INTERNAL_ONLY_CATEGORIES.contains(cat.as_str()) {
+                    *category_counts.entry(cat).or_insert(0) += 1;
+                }
+            }
+        }
+
+        Ok(json!({
+            "domain_count": domain_count,
+            "page_count": page_count,
+            "category_counts": category_counts,
+            "rating_counts": rating_counts,
+            "discovery_counts": {
+                "verified": verified,
+                "pending": pending,
+                "dead": dead
+            }
+        }))
+    }
+
+    pub fn search_pages(
+        &self,
+        tantivy: &TantivyStore,
+        q: Option<&str>,
+        category: Option<&str>,
+        domain: Option<&str>,
+        limit: usize,
+        offset: usize,
+        semantic: bool,
+    ) -> Result<Value> {
+        if let Some(cat) = category {
+            if !VALID_CATEGORIES.contains(cat) {
+                let mut valid: Vec<&str> = VALID_CATEGORIES.iter().copied().collect();
+                valid.sort_unstable();
+                return Ok(json!({
+                    "error": format!("invalid category, must be one of {}", serde_json::to_string(&valid).unwrap())
+                }));
+            }
+        }
+
+        let (clone, q_text, err) = split_clone_query(q);
+        if let Some(e) = err {
+            return Ok(json!({ "error": e }));
+        }
+
+        if q_text.trim().is_empty() && category.is_none() && domain.is_none() && clone.is_none() {
+            return Ok(json!({
+                "error": "provide a search term q, or at least a category/domain to browse"
+            }));
+        }
+        if clone.is_some() && semantic {
+            return Ok(json!({
+                "error": "clone: cannot be combined with similar-meaning search"
+            }));
+        }
+        if semantic && q.unwrap_or("").trim().is_empty() {
+            return Ok(json!({
+                "error": "semantic search needs a query term q"
+            }));
+        }
+
+        let suppressed = self.suppressed_hosts()?;
+
+        if semantic {
+            let query_vec = embed_text(&q_text);
+            let terms: Vec<String> = q_text
+                .split_whitespace()
+                .map(|s| s.to_lowercase())
+                .collect();
+
+            struct Cand {
+                score: f32,
+                hit: SearchHit,
+            }
+            let mut candidates: Vec<Cand> = Vec::new();
+            {
+                let conn = self.conn.lock().unwrap();
+                let mut stmt = conn.prepare(
+                    "SELECT p.id, p.url, p.domain, p.title, p.body_text, p.content_category, p.language,
+                            p.published_at, p.crawled_at, p.mirrors_json, p.embedding_blob,
+                            d.safety_rating, d.is_up, d.last_seen_at, d.preview_description
+                     FROM pages p
+                     JOIN domains d ON d.host = p.domain",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, Option<Vec<u8>>>(10)?,
+                        r.get::<_, String>(11)?,
+                        r.get::<_, i64>(12)?,
+                        r.get::<_, String>(13)?,
+                        r.get::<_, Option<String>>(14)?,
+                    ))
+                })?;
+
+                for row in rows {
+                    let (
+                        url,
+                        dom,
+                        title,
+                        body,
+                        cat,
+                        lang,
+                        pub_at,
+                        crawled_at,
+                        mirrors_json,
+                        emb_blob,
+                        rating,
+                        is_up,
+                        last_seen,
+                        preview_desc,
+                    ) = row?;
+
+                    if is_suppressed(Some(&rating)) {
+                        continue;
+                    }
+                    if let Some(c) = category {
+                        if cat != c {
+                            continue;
+                        }
+                    }
+                    if let Some(d_filter) = domain {
+                        if dom != d_filter {
+                            continue;
+                        }
+                    }
+
+                    let doc_vec = emb_blob
+                        .as_deref()
+                        .and_then(decode_embedding)
+                        .unwrap_or_else(|| embed_text(&format!("{title} {body}")));
+                    let sim = cosine_similarity(&query_vec, &doc_vec);
+                    if sim <= 0.08 {
+                        continue;
+                    }
+
+                    let mirrors: Vec<MirrorLink> =
+                        serde_json::from_str(&mirrors_json).unwrap_or_default();
+                    candidates.push(Cand {
+                        score: sim,
+                        hit: SearchHit {
+                            url,
+                            domain: dom,
+                            title: redact(&title),
+                            snippet: highlight_terms(&body, &terms),
+                            content_category: cat,
+                            language: lang,
+                            published_at: pub_at,
+                            crawled_at,
+                            safety_rating: public_label(Some(&rating)),
+                            is_up: is_up != 0,
+                            last_seen_at: last_seen,
+                            preview_description: preview_desc,
+                            mirrors,
+                        },
+                    });
+                }
+            }
+
+            candidates.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+            let total = candidates.len();
+            let results: Vec<SearchHit> = candidates
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .map(|c| c.hit)
+                .collect();
+
+            return Ok(json!({
+                "query": q.unwrap_or(""),
+                "total": total,
+                "count": results.len(),
+                "results": results
+            }));
+        }
+
+        // Standard Tantivy BM25 search
+        let fetch_limit = (limit + 50).min(200);
+        let (total, tantivy_hits) = tantivy.search(
+            &q_text,
+            category,
+            domain,
+            clone.as_deref(),
+            &suppressed,
+            fetch_limit,
+            offset,
+        )?;
+
+        struct RawPageRow {
+            url: String,
+            domain: String,
+            title: String,
+            content_category: String,
+            language: String,
+            published_at: String,
+            crawled_at: String,
+            mirrors: Vec<MirrorLink>,
+            embedding: Option<Vec<f32>>,
+            safety_rating: String,
+            is_up: bool,
+            last_seen_at: String,
+            preview_description: Option<String>,
+            snippet_html: String,
+        }
+
+        let mut loaded: Vec<RawPageRow> = Vec::with_capacity(tantivy_hits.len());
+        {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT p.url, p.domain, p.title, p.content_category, p.language,
+                        p.published_at, p.crawled_at, p.mirrors_json, p.embedding_blob,
+                        d.safety_rating, d.is_up, d.last_seen_at, d.preview_description
+                 FROM pages p
+                 JOIN domains d ON d.host = p.domain
+                 WHERE p.id = ?1",
+            )?;
+            for th in tantivy_hits {
+                if let Some(row) = stmt
+                    .query_row(params![th.page_id as i64], |r| {
+                        let mirrors_json: String = r.get(7)?;
+                        let emb_blob: Option<Vec<u8>> = r.get(8)?;
+                        Ok(RawPageRow {
+                            url: r.get(0)?,
+                            domain: r.get(1)?,
+                            title: r.get(2)?,
+                            content_category: r.get(3)?,
+                            language: r.get(4)?,
+                            published_at: r.get(5)?,
+                            crawled_at: r.get(6)?,
+                            mirrors: serde_json::from_str(&mirrors_json).unwrap_or_default(),
+                            embedding: emb_blob.as_deref().and_then(decode_embedding),
+                            safety_rating: r.get(9)?,
+                            is_up: r.get::<_, i64>(10)? != 0,
+                            last_seen_at: r.get(11)?,
+                            preview_description: r.get(12)?,
+                            snippet_html: th.snippet_html.clone(),
+                        })
+                    })
+                    .optional()?
+                {
+                    if !is_suppressed(Some(&row.safety_rating)) {
+                        loaded.push(row);
+                    }
+                }
+            }
+        }
+
+        // Cross-domain mirror deduplication at cosine similarity >= 0.97 when not clone: query
+        let results: Vec<SearchHit> = if clone.is_none() && loaded.len() > 1 {
+            let n = loaded.len();
+            let mut parent: Vec<usize> = (0..n).collect();
+            fn find(p: &mut [usize], mut x: usize) -> usize {
+                while p[x] != x {
+                    p[x] = p[p[x]];
+                    x = p[x];
+                }
+                x
+            }
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    if loaded[i].domain == loaded[j].domain {
+                        continue;
+                    }
+                    if let (Some(ref ea), Some(ref eb)) = (&loaded[i].embedding, &loaded[j].embedding) {
+                        if cosine_similarity(ea, eb) >= 0.97 {
+                            let ra = find(&mut parent, i);
+                            let rb = find(&mut parent, j);
+                            if ra != rb {
+                                // Keep lowest index (highest BM25 rank) as canonical root
+                                if ra < rb {
+                                    parent[rb] = ra;
+                                } else {
+                                    parent[ra] = rb;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut canonical_mirrors: HashMap<usize, Vec<MirrorLink>> = HashMap::new();
+            for i in 0..n {
+                let root = find(&mut parent, i);
+                if root != i {
+                    let dom = loaded[i].domain.clone();
+                    let url = loaded[i].url.clone();
+                    let list = canonical_mirrors.entry(root).or_default();
+                    if !list.iter().any(|m| m.domain == dom) {
+                        list.push(MirrorLink { domain: dom, url });
+                    }
+                }
+            }
+
+            loaded
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| find(&mut parent, *i) == *i)
+                .take(limit)
+                .map(|(i, row)| {
+                    let mut mirrors = row.mirrors;
+                    if let Some(extra) = canonical_mirrors.remove(&i) {
+                        for m in extra {
+                            if !mirrors.iter().any(|ex| ex.domain == m.domain) {
+                                mirrors.push(m);
+                            }
+                        }
+                    }
+                    SearchHit {
+                        url: row.url,
+                        domain: row.domain,
+                        title: redact(&row.title),
+                        snippet: redact(&row.snippet_html),
+                        content_category: row.content_category,
+                        language: row.language,
+                        published_at: row.published_at,
+                        crawled_at: row.crawled_at,
+                        safety_rating: public_label(Some(&row.safety_rating)),
+                        is_up: row.is_up,
+                        last_seen_at: row.last_seen_at,
+                        preview_description: row.preview_description,
+                        mirrors,
+                    }
+                })
+                .collect()
+        } else {
+            loaded
+                .into_iter()
+                .take(limit)
+                .map(|row| SearchHit {
+                    url: row.url,
+                    domain: row.domain,
+                    title: redact(&row.title),
+                    snippet: redact(&row.snippet_html),
+                    content_category: row.content_category,
+                    language: row.language,
+                    published_at: row.published_at,
+                    crawled_at: row.crawled_at,
+                    safety_rating: public_label(Some(&row.safety_rating)),
+                    is_up: row.is_up,
+                    last_seen_at: row.last_seen_at,
+                    preview_description: row.preview_description,
+                    mirrors: row.mirrors,
+                })
+                .collect()
+        };
+
+        Ok(json!({
+            "query": q.unwrap_or(""),
+            "total": total,
+            "count": results.len(),
+            "results": results
+        }))
+    }
+
+    pub fn get_clusters(
+        &self,
+        min_hosts: usize,
+        category: Option<&str>,
+        sort: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Value> {
+        if let Some(cat) = category {
+            if !VALID_CATEGORIES.contains(cat) {
+                let mut valid: Vec<&str> = VALID_CATEGORIES.iter().copied().collect();
+                valid.sort_unstable();
+                return Ok(json!({
+                    "error": format!("invalid category, must be one of {}", serde_json::to_string(&valid).unwrap())
+                }));
+            }
+        }
+        if offset + limit > 500 {
+            return Ok(json!({ "error": "clusters are limited to the first 500" }));
+        }
+
+        struct GroupRow {
+            domain: String,
+            title: String,
+            category: String,
+            language: String,
+            crawled_at: String,
+            safety_rating: String,
+        }
+        let mut by_group: HashMap<String, Vec<GroupRow>> = HashMap::new();
+        {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT p.dup_group, p.domain, p.title, p.content_category, p.language, p.crawled_at, d.safety_rating
+                 FROM pages p
+                 JOIN domains d ON d.host = p.domain
+                 WHERE p.dup_group IS NOT NULL AND p.dup_group != ''",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    GroupRow {
+                        domain: r.get(1)?,
+                        title: r.get(2)?,
+                        category: r.get(3)?,
+                        language: r.get(4)?,
+                        crawled_at: r.get(5)?,
+                        safety_rating: r.get(6)?,
+                    },
+                ))
+            })?;
+
+            for row in rows {
+                let (grp, item) = row?;
+                if is_suppressed(Some(&item.safety_rating))
+                    || INTERNAL_ONLY_CATEGORIES.contains(item.category.as_str())
+                {
+                    continue;
+                }
+                if let Some(c) = category {
+                    if item.category != c {
+                        continue;
+                    }
+                }
+                by_group.entry(grp).or_default().push(item);
+            }
+        }
+
+        let mut clusters: Vec<ClusterSummary> = Vec::new();
+        for (id, rows) in by_group {
+            let hosts: HashSet<&str> = rows.iter().map(|r| r.domain.as_str()).collect();
+            if hosts.len() < min_hosts {
+                continue;
+            }
+            let mut cat_counts: BTreeMap<String, usize> = BTreeMap::new();
+            let mut safety: BTreeMap<String, usize> = BTreeMap::new();
+            let mut last_crawled = String::new();
+            for r in &rows {
+                *cat_counts.entry(r.category.clone()).or_insert(0) += 1;
+                let lbl = public_label(Some(&r.safety_rating)).label.to_string();
+                *safety.entry(lbl).or_insert(0) += 1;
+                if r.crawled_at > last_crawled {
+                    last_crawled = r.crawled_at.clone();
+                }
+            }
+            clusters.push(ClusterSummary {
+                id,
+                pages: rows.len(),
+                hosts: hosts.len(),
+                title: redact(&rows[0].title),
+                categories: cat_counts
+                    .into_iter()
+                    .map(|(category, count)| ClusterCategoryCount { category, count })
+                    .collect(),
+                safety,
+                last_crawled,
+                language: rows[0].language.clone(),
+            });
+        }
+
+        clusters.sort_by(|a, b| match sort {
+            "pages" => b.pages.cmp(&a.pages),
+            "recent" => b.last_crawled.cmp(&a.last_crawled),
+            _ => b.hosts.cmp(&a.hosts).then_with(|| b.pages.cmp(&a.pages)),
+        });
+
+        let total = clusters.len().min(500);
+        let capped = clusters.len() >= 500;
+        let sliced: Vec<ClusterSummary> = clusters.into_iter().skip(offset).take(limit).collect();
+
+        Ok(json!({
+            "count": sliced.len(),
+            "total": total,
+            "capped": capped,
+            "min_hosts": min_hosts,
+            "sort": sort,
+            "clusters": sliced
+        }))
+    }
+
+    pub fn search_entities(
+        &self,
+        entity_type: &str,
+        value: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Value> {
+        if !VALID_ENTITY_TYPES.contains(entity_type) {
+            let mut valid: Vec<&str> = VALID_ENTITY_TYPES.iter().copied().collect();
+            valid.sort_unstable();
+            return Ok(json!({
+                "error": format!("invalid entity type, must be one of {}", serde_json::to_string(&valid).unwrap())
+            }));
+        }
+
+        let clean = value.trim();
+        if entity_type == "email" {
+            let h = hash_email(clean);
+            let conn = self.conn.lock().unwrap();
+            let row: Option<(String, i64)> = conn
+                .query_row(
+                    "SELECT first_seen_at, sighting_count FROM breach_hashes WHERE email_hash = ?1",
+                    params![h],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            return match row {
+                None => Ok(json!({
+                    "type": "email",
+                    "found": false,
+                    "first_seen_at": null,
+                    "sighting_count": 0
+                })),
+                Some((first_seen, count)) => Ok(json!({
+                    "type": "email",
+                    "found": true,
+                    "first_seen_at": first_seen,
+                    "sighting_count": count
+                })),
+            };
+        }
+
+        let norm = clean.to_lowercase();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT p.url, p.title, p.content_category, p.published_at,
+                    e.domain, e.entity_type, e.entity_value,
+                    e.first_seen_at, e.last_seen_at, e.sighting_count, e.still_present,
+                    d.safety_rating, d.is_up, d.last_seen_at
+             FROM entities e
+             JOIN pages p ON p.id = e.page_id
+             JOIN domains d ON d.host = e.domain
+             WHERE e.entity_type = ?1 AND e.entity_value_lower = ?2",
+        )?;
+        let rows = stmt.query_map(params![entity_type, norm], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, i64>(9)?,
+                r.get::<_, i64>(10)?,
+                r.get::<_, String>(11)?,
+                r.get::<_, i64>(12)?,
+                r.get::<_, String>(13)?,
+            ))
+        })?;
+
+        let mut matched: Vec<Value> = Vec::new();
+        for row in rows {
+            let (
+                url,
+                title,
+                cat,
+                pub_at,
+                dom,
+                etype,
+                eval,
+                efirst,
+                elast,
+                ecount,
+                epresent,
+                rating,
+                is_up,
+                d_last,
+            ) = row?;
+            if is_suppressed(Some(&rating)) {
+                continue;
+            }
+            matched.push(json!({
+                "url": url,
+                "title": redact(&title),
+                "content_category": cat,
+                "published_at": pub_at,
+                "domain": dom,
+                "safety_rating": public_label(Some(&rating)),
+                "is_up": is_up != 0,
+                "last_seen_at": d_last,
+                "snippet": format!("Matched {}: {}", etype, eval),
+                "entity_first_seen_at": efirst,
+                "entity_last_seen_at": elast,
+                "entity_sighting_count": ecount,
+                "entity_still_present": epresent != 0
+            }));
+        }
+
+        let total = matched.len();
+        let sliced: Vec<Value> = matched.into_iter().skip(offset).take(limit).collect();
+
+        Ok(json!({
+            "type": entity_type,
+            "found": total > 0,
+            "total": total,
+            "count": sliced.len(),
+            "results": sliced
+        }))
+    }
+
+    pub fn get_recent_cves(&self, limit: usize) -> Result<Value> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT e.entity_value, SUM(e.sighting_count) as mentions, MAX(e.last_seen_at) as latest
+             FROM entities e
+             JOIN domains d ON d.host = e.domain
+             WHERE e.entity_type = 'cve' AND d.safety_rating != 'csam-confirmed'
+             GROUP BY e.entity_value
+             ORDER BY latest DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(json!({
+                "cve_id": r.get::<_, String>(0)?,
+                "mentions": r.get::<_, i64>(1)?,
+                "last_seen_at": r.get::<_, String>(2)?
+            }))
+        })?;
+        let cves: Vec<Value> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(json!({
+            "count": cves.len(),
+            "cves": cves
+        }))
+    }
+
+    pub fn get_domain_raw(&self, host: &str) -> Result<Option<DomainRaw>> {
+        let clean = host.trim().to_lowercase();
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(String, String, String, String, String, i64)> = conn
+            .query_row(
+                "SELECT host, title, safety_rating, first_seen_at, last_seen_at, is_up
+                 FROM domains WHERE host = ?1",
+                params![clean],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        let Some((host, title, safety_rating, first_seen_at, last_seen_at, is_up)) = row else {
+            return Ok(None);
+        };
+        let page_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pages WHERE domain = ?1",
+            params![host],
+            |r| r.get(0),
+        )?;
+        Ok(Some(DomainRaw {
+            host,
+            title,
+            raw_safety_rating: safety_rating,
+            first_seen_at,
+            last_seen_at,
+            is_up: is_up != 0,
+            page_count: page_count as usize,
+        }))
+    }
+
+    pub fn get_domain_summary(&self, host: &str) -> Result<Option<Value>> {
+        let Some(d) = self.get_domain_raw(host)? else {
+            return Ok(None);
+        };
+        if is_suppressed(Some(&d.raw_safety_rating)) {
+            return Ok(None);
+        }
+        Ok(Some(json!({
+            "host": d.host,
+            "safety_rating": public_label(Some(&d.raw_safety_rating)),
+            "title": redact(&d.title),
+            "first_seen_at": d.first_seen_at,
+            "last_seen_at": d.last_seen_at,
+            "is_up": d.is_up,
+            "page_count": d.page_count
+        })))
+    }
+
+    pub fn get_ransomware_victims(
+        &self,
+        group: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Value> {
+        let conn = self.conn.lock().unwrap();
+        let mut group_stmt = conn.prepare(
+            "SELECT group_name, COUNT(*) as cnt
+             FROM ransomware_victims
+             GROUP BY group_name
+             ORDER BY cnt DESC",
+        )?;
+        let groups: Vec<GroupCount> = group_stmt
+            .query_map([], |r| {
+                Ok(GroupCount {
+                    group_name: r.get(0)?,
+                    victim_count: r.get::<_, i64>(1)? as usize,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let (total, victims): (usize, Vec<RansomwareVictim>) = if let Some(g) = group {
+            let total: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM ransomware_victims WHERE group_name = ?1",
+                params![g],
+                |r| r.get(0),
+            )?;
+            let mut stmt = conn.prepare(
+                "SELECT id, group_name, victim_name, discovered_at, description, link, magnet
+                 FROM ransomware_victims
+                 WHERE group_name = ?1
+                 ORDER BY discovered_at DESC
+                 LIMIT ?2 OFFSET ?3",
+            )?;
+            let list = stmt
+                .query_map(params![g, limit as i64, offset as i64], |r| {
+                    Ok(RansomwareVictim {
+                        id: r.get(0)?,
+                        group_name: r.get(1)?,
+                        victim_name: redact(&r.get::<_, String>(2)?),
+                        discovered_at: r.get(3)?,
+                        description: redact(&r.get::<_, String>(4)?),
+                        link: r.get(5)?,
+                        magnet: r.get(6)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            (total as usize, list)
+        } else {
+            let total: i64 =
+                conn.query_row("SELECT COUNT(*) FROM ransomware_victims", [], |r| r.get(0))?;
+            let mut stmt = conn.prepare(
+                "SELECT id, group_name, victim_name, discovered_at, description, link, magnet
+                 FROM ransomware_victims
+                 ORDER BY discovered_at DESC
+                 LIMIT ?1 OFFSET ?2",
+            )?;
+            let list = stmt
+                .query_map(params![limit as i64, offset as i64], |r| {
+                    Ok(RansomwareVictim {
+                        id: r.get(0)?,
+                        group_name: r.get(1)?,
+                        victim_name: redact(&r.get::<_, String>(2)?),
+                        discovered_at: r.get(3)?,
+                        description: redact(&r.get::<_, String>(4)?),
+                        link: r.get(5)?,
+                        magnet: r.get(6)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            (total as usize, list)
+        };
+
+        Ok(json!({
+            "total": total,
+            "count": victims.len(),
+            "victims": victims,
+            "groups": groups
+        }))
+    }
+
+    pub fn upsert_ransomware_victims(
+        &self,
+        items: &[(String, String, String, String, String, Option<String>)],
+    ) -> Result<Vec<RansomwareVictim>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut inserted = Vec::new();
+        for (group_name, victim_name, discovered_at, description, link, magnet) in items {
+            let changed = tx.execute(
+                "INSERT OR IGNORE INTO ransomware_victims
+                 (group_name, victim_name, discovered_at, description, link, magnet)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![group_name, victim_name, discovered_at, description, link, magnet],
+            )?;
+            if changed > 0 {
+                let id = tx.last_insert_rowid();
+                inserted.push(RansomwareVictim {
+                    id,
+                    group_name: group_name.clone(),
+                    victim_name: victim_name.clone(),
+                    discovered_at: discovered_at.clone(),
+                    description: description.clone(),
+                    link: link.clone(),
+                    magnet: magnet.clone(),
+                });
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    pub fn get_telegram_channels(&self) -> Result<Value> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT channel, COUNT(*) as cnt, MAX(posted_at) as latest
+             FROM telegram_posts
+             GROUP BY channel
+             ORDER BY latest DESC",
+        )?;
+        let channels: Vec<TelegramChannelInfo> = stmt
+            .query_map([], |r| {
+                Ok(TelegramChannelInfo {
+                    channel: r.get(0)?,
+                    post_count: r.get::<_, i64>(1)? as usize,
+                    latest_at: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(json!({
+            "window_days": 7,
+            "count": channels.len(),
+            "channels": channels
+        }))
+    }
+
+    pub fn get_telegram_posts(
+        &self,
+        channel: Option<&str>,
+        q: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Value> {
+        let clean_channel = channel.map(|s| s.to_lowercase());
+        let clean_q = q.map(|s| s.trim().to_lowercase()).unwrap_or_default();
+        let cutoff = (Utc::now() - Duration::days(7)).to_rfc3339();
+
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, channel, posted_at, url, snippet, lang, translation
+             FROM telegram_posts
+             ORDER BY posted_at DESC",
+        )?;
+        let all_rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut filtered: Vec<TelegramPost> = Vec::new();
+        for (id, ch, posted_at, url, snippet, lang, translation) in all_rows {
+            if let Some(ref c) = clean_channel {
+                if &ch != c {
+                    continue;
+                }
+            }
+            if !clean_q.is_empty() {
+                let hay = format!(
+                    "{ch} {snippet} {}",
+                    translation.as_deref().unwrap_or("")
+                )
+                .to_lowercase();
+                if !hay.contains(&clean_q) {
+                    continue;
+                }
+            }
+            filtered.push(TelegramPost {
+                id,
+                channel: ch,
+                older: posted_at < cutoff,
+                posted_at,
+                url,
+                snippet: redact(&snippet),
+                lang,
+                translation,
+            });
+        }
+
+        let total = filtered.len();
+        let posts: Vec<TelegramPost> = filtered.into_iter().skip(offset).take(limit).collect();
+
+        Ok(json!({
+            "window_days": 7,
+            "channel": clean_channel,
+            "query": q.map(|s| s.trim()).filter(|s| !s.is_empty()),
+            "total": total,
+            "count": posts.len(),
+            "posts": posts
+        }))
+    }
+
+    pub fn upsert_telegram_posts(
+        &self,
+        posts: &[(String, String, String, Option<String>, String)],
+    ) -> Result<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut count = 0_usize;
+        for (channel, external_id, posted_at, url, snippet) in posts {
+            let changed = tx.execute(
+                "INSERT OR IGNORE INTO telegram_posts
+                 (channel, external_id, posted_at, url, snippet)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![channel, external_id, posted_at, url, snippet],
+            )?;
+            count += changed;
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    pub fn purge_old_telegram_posts(&self, max_age_days: i64) -> Result<usize> {
+        let cutoff = (Utc::now() - Duration::days(max_age_days)).to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let deleted = conn.execute(
+            "DELETE FROM telegram_posts WHERE posted_at < ?1",
+            params![cutoff],
+        )?;
+        Ok(deleted)
+    }
+
+    pub fn get_marketplace_trends(&self, domain: Option<&str>) -> Result<Value> {
+        let conn = self.conn.lock().unwrap();
+        let sql = if domain.is_some() {
+            "SELECT m.domain, m.currency, COUNT(*), AVG(m.amount), MIN(m.amount), MAX(m.amount)
+             FROM marketplace_prices m
+             JOIN domains d ON d.host = m.domain
+             WHERE d.safety_rating != 'csam-confirmed' AND m.domain = ?1
+             GROUP BY m.domain, m.currency
+             ORDER BY COUNT(*) DESC"
+        } else {
+            "SELECT m.domain, m.currency, COUNT(*), AVG(m.amount), MIN(m.amount), MAX(m.amount)
+             FROM marketplace_prices m
+             JOIN domains d ON d.host = m.domain
+             WHERE d.safety_rating != 'csam-confirmed'
+             GROUP BY m.domain, m.currency
+             ORDER BY COUNT(*) DESC"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let trends: Vec<MarketplaceTrend> = if let Some(dom) = domain {
+            stmt.query_map(params![dom], |r| {
+                Ok(MarketplaceTrend {
+                    domain: r.get(0)?,
+                    currency: r.get(1)?,
+                    count: r.get::<_, i64>(2)? as usize,
+                    avg_price: r.get(3)?,
+                    min_price: r.get(4)?,
+                    max_price: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            stmt.query_map([], |r| {
+                Ok(MarketplaceTrend {
+                    domain: r.get(0)?,
+                    currency: r.get(1)?,
+                    count: r.get::<_, i64>(2)? as usize,
+                    avg_price: r.get(3)?,
+                    min_price: r.get(4)?,
+                    max_price: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        Ok(json!({
+            "count": trends.len(),
+            "trends": trends
+        }))
+    }
+
+    pub fn check_breach(&self, email: &str) -> Result<Value> {
+        let clean = email.trim().to_lowercase();
+        if clean.is_empty() || !clean.contains('@') {
+            return Ok(json!({ "error": "provide a valid email address" }));
+        }
+        let h = hash_email(&clean);
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(String, String, i64)> = conn
+            .query_row(
+                "SELECT first_seen_at, last_seen_at, sighting_count
+                 FROM breach_hashes WHERE email_hash = ?1",
+                params![h],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        let Some((first_seen_at, last_seen_at, sighting_count)) = row else {
+            return Ok(json!({ "found": false, "sighting_count": 0 }));
+        };
+
+        let age_days = DateTime::parse_from_rfc3339(&last_seen_at)
+            .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_days())
+            .unwrap_or(999);
+
+        let confidence = if sighting_count >= 3 {
+            "High"
+        } else if sighting_count >= 2 || age_days <= 30 {
+            "Medium"
+        } else {
+            "Low"
+        };
+
+        Ok(json!({
+            "found": true,
+            "first_seen_at": first_seen_at,
+            "last_seen_at": last_seen_at,
+            "sighting_count": sighting_count,
+            "confidence": confidence
+        }))
+    }
+
+    pub fn subscribe_digest(&self, email: &str) -> Result<Value> {
+        let clean = email.trim().to_lowercase();
+        if clean.len() > 254 || !STRICT_EMAIL_RE.is_match(&clean) {
+            return Ok(json!({ "error": "provide a valid email address" }));
+        }
+        let token = random_token(18);
+        let now = now_iso();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO digest_subscriptions (email, unsubscribe_token, active, subscribed_at)
+             VALUES (?1, ?2, 1, ?3)
+             ON CONFLICT(email) DO UPDATE SET unsubscribe_token = excluded.unsubscribe_token, active = 1, subscribed_at = excluded.subscribed_at",
+            params![clean, token, now],
+        )?;
+        Ok(json!({
+            "subscribed": true,
+            "unsubscribe_token": token
+        }))
+    }
+
+    pub fn unsubscribe_digest(&self, token: &str) -> Result<Value> {
+        let conn = self.conn.lock().unwrap();
+        let updated = conn.execute(
+            "UPDATE digest_subscriptions SET active = 0 WHERE unsubscribe_token = ?1 AND active = 1",
+            params![token],
+        )?;
+        Ok(json!({ "removed": updated > 0 }))
+    }
+
+    pub fn create_watchlist(&self, keyword: &str, webhook_url: &str) -> Result<Value> {
+        let clean_kw = keyword.trim();
+        let clean_webhook = webhook_url.trim();
+        if clean_kw.len() < 2 || clean_kw.len() > 200 {
+            return Ok(json!({ "error": "keyword must be 2–200 chars" }));
+        }
+        if !clean_webhook.starts_with("https://") && !clean_webhook.starts_with("http://") {
+            return Ok(json!({ "error": "webhook_url must start with https://" }));
+        }
+        let re = match Regex::new(&format!("(?i){clean_kw}")) {
+            Ok(r) => r,
+            Err(_) => return Ok(json!({ "error": "invalid regular expression in keyword" })),
+        };
+
+        let token = random_token(18);
+        let now = now_iso();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO watchlists (keyword, webhook_url, unsubscribe_token, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![clean_kw, clean_webhook, token, now],
+        )?;
+        let id = conn.last_insert_rowid();
+
+        let mut stmt = conn.prepare("SELECT victim_name, description FROM ransomware_victims")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut retro_matches = 0_usize;
+        for row in rows {
+            let (name, desc) = row?;
+            if re.is_match(&name) || re.is_match(&desc) {
+                retro_matches += 1;
+            }
+        }
+
+        Ok(json!({
+            "id": id,
+            "keyword": clean_kw,
+            "unsubscribe_token": token,
+            "retro_hunt_matches": retro_matches
+        }))
+    }
+
+    pub fn delete_watchlist(&self, token: &str) -> Result<Value> {
+        let conn = self.conn.lock().unwrap();
+        let deleted = conn.execute(
+            "DELETE FROM watchlists WHERE unsubscribe_token = ?1",
+            params![token],
+        )?;
+        Ok(json!({ "removed": deleted > 0 }))
+    }
+
+    pub fn list_watchlists(&self) -> Result<Vec<WatchlistRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, keyword, webhook_url, unsubscribe_token, created_at FROM watchlists",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(WatchlistRow {
+                id: r.get(0)?,
+                keyword: r.get(1)?,
+                webhook_url: r.get(2)?,
+                unsubscribe_token: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn create_report(&self, host: &str, reason: &str) -> Result<Value> {
+        let clean_host = host.trim();
+        let clean_reason = reason.trim();
+        if clean_host.is_empty() || clean_reason.is_empty() || clean_reason.len() > 2000 {
+            return Ok(json!({ "error": "provide a host and a reason (max 2000 chars)" }));
+        }
+        let now = now_iso();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO site_reports (host, reason, status, reported_at)
+             VALUES (?1, ?2, 'pending', ?3)",
+            params![clean_host, clean_reason, now],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(json!({
+            "id": id,
+            "status": "pending"
+        }))
+    }
+
+    pub fn get_pending_reports(&self) -> Result<Vec<SiteReport>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, host, reason, status, reported_at, resolved_at, resolution_note
+             FROM site_reports
+             WHERE status = 'pending'
+             ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SiteReport {
+                id: r.get(0)?,
+                host: r.get(1)?,
+                reason: r.get(2)?,
+                status: r.get(3)?,
+                reported_at: r.get(4)?,
+                resolved_at: r.get(5)?,
+                resolution_note: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn resolve_report(
+        &self,
+        report_id: i64,
+        note: &str,
+        override_rating: Option<&str>,
+    ) -> Result<Value> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let host: Option<String> = tx
+            .query_row(
+                "SELECT host FROM site_reports WHERE id = ?1",
+                params![report_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(host) = host else {
+            return Ok(json!({ "error": "report not found" }));
+        };
+        let now = now_iso();
+        tx.execute(
+            "UPDATE site_reports SET status = 'resolved', resolved_at = ?1, resolution_note = ?2 WHERE id = ?3",
+            params![now, note, report_id],
+        )?;
+        if let Some(rating) = override_rating {
+            tx.execute(
+                "UPDATE domains SET safety_rating = ?1 WHERE host = ?2",
+                params![rating, host],
+            )?;
+        }
+        tx.commit()?;
+        Ok(json!({ "resolved": true }))
+    }
+
+    pub fn create_verification_claim(&self, host: &str) -> Result<Value> {
+        let clean_host = host.trim().to_lowercase();
+        if !clean_host.ends_with(".onion") {
+            return Ok(json!({ "error": "provide a .onion host" }));
+        }
+        let verify_token = format!("darknyx-verify-{}", random_hex(12));
+        let now = now_iso();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO verification_claims (host, token, status, created_at)
+             VALUES (?1, ?2, 'pending', ?3)",
+            params![clean_host, verify_token, now],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(json!({
+            "id": id,
+            "token": verify_token,
+            "instructions": format!(
+                "Add the text '{}' anywhere on your site's homepage. It's checked against already-crawled pages on the next scheduled crawl pass (roughly every 12 hours), not instantly.",
+                verify_token
+            )
+        }))
+    }
+
+    pub fn get_verification_status(&self, host: &str) -> Result<Option<Value>> {
+        let clean_host = host.trim().to_lowercase();
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT host, status, created_at FROM verification_claims
+                 WHERE host = ?1 ORDER BY id DESC LIMIT 1",
+                params![clean_host],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(host, status, created_at)| {
+            json!({
+                "host": host,
+                "status": status,
+                "created_at": created_at
+            })
+        }))
+    }
+
+    pub fn list_pending_verifications(&self) -> Result<Vec<PendingVerification>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, host, token FROM verification_claims WHERE status = 'pending'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(PendingVerification {
+                id: r.get(0)?,
+                host: r.get(1)?,
+                token: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn mark_verification_verified(&self, claim_id: i64, host: &str) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE verification_claims SET status = 'verified' WHERE id = ?1",
+            params![claim_id],
+        )?;
+        tx.execute(
+            "UPDATE domains SET safety_rating = 'legitimate' WHERE host = ?1 AND safety_rating != 'csam-confirmed'",
+            params![host],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_transparency_stats(&self) -> Result<Value> {
+        let conn = self.conn.lock().unwrap();
+        let resolved_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM site_reports WHERE status = 'resolved'",
+            [],
+            |r| r.get(0),
+        )?;
+        let pending_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM site_reports WHERE status = 'pending'",
+            [],
+            |r| r.get(0),
+        )?;
+        let verified_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM verification_claims WHERE status = 'verified'",
+            [],
+            |r| r.get(0),
+        )?;
+        let mut stmt = conn.prepare("SELECT safety_rating FROM domains")?;
+        let mut rating_breakdown: HashMap<String, usize> = HashMap::new();
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let rating = row?;
+            if !is_suppressed(Some(&rating)) {
+                *rating_breakdown.entry(rating).or_insert(0) += 1;
+            }
+        }
+        Ok(json!({
+            "reports_resolved_last_30d": resolved_count,
+            "reports_pending": pending_count,
+            "verifications_approved": verified_count,
+            "rating_breakdown": rating_breakdown
+        }))
+    }
+
+    pub fn list_known_domains(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT host FROM domains WHERE safety_rating != 'csam-confirmed'")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn mark_domain_up_status(&self, host: &str, is_up: bool) -> Result<()> {
+        let now = now_iso();
+        let conn = self.conn.lock().unwrap();
+        if is_up {
+            conn.execute(
+                "UPDATE domains SET is_up = 1, last_seen_at = ?1, discovery_status = 'verified' WHERE host = ?2",
+                params![now, host],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE domains SET is_up = 0, discovery_status = 'dead' WHERE host = ?1",
+                params![host],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn register_seed_domain(&self, host: &str) -> Result<()> {
+        let now = now_iso();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO domains (host, title, safety_rating, first_seen_at, last_seen_at, is_up, discovery_status)
+             VALUES (?1, ?1, 'unrated', ?2, ?2, 1, 'pending')",
+            params![host, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_crawled_page(&self, input: UpsertPageInput) -> Result<IndexedPageDoc> {
+        let now = now_iso();
+        let embedding = embed_text(&format!("{} {}", input.title, input.body_text));
+        let emb_blob = encode_embedding(&embedding);
+        let mirrors_json = serde_json::to_string(&input.mirrors)?;
+        let keywords_json = serde_json::to_string(&input.keywords)?;
+        let keywords_joined = input.keywords.join(" ");
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        // Never downgrade verified legitimate or csam-confirmed ratings automatically
+        tx.execute(
+            "INSERT INTO domains (host, title, safety_rating, first_seen_at, last_seen_at, is_up, discovery_status)
+             VALUES (?1, ?2, ?3, ?4, ?4, 1, ?5)
+             ON CONFLICT(host) DO UPDATE SET
+               title = CASE WHEN domains.title = '' OR domains.title = domains.host THEN excluded.title ELSE domains.title END,
+               last_seen_at = excluded.last_seen_at,
+               is_up = 1,
+               discovery_status = 'verified',
+               safety_rating = CASE
+                 WHEN domains.safety_rating IN ('legitimate', 'csam-confirmed') THEN domains.safety_rating
+                 WHEN domains.safety_rating = 'unrated' THEN excluded.safety_rating
+                 ELSE domains.safety_rating
+               END",
+            params![
+                input.domain,
+                input.title,
+                input.safety_rating,
+                now,
+                input.discovery_status
+            ],
+        )?;
+
+        tx.execute(
+            "INSERT INTO pages (url, domain, title, body_text, content_category, language, published_at, crawled_at, dup_group, mirrors_json, keywords_json, embedding_blob)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(url) DO UPDATE SET
+               title = excluded.title,
+               body_text = excluded.body_text,
+               content_category = excluded.content_category,
+               language = excluded.language,
+               crawled_at = excluded.crawled_at,
+               dup_group = excluded.dup_group,
+               mirrors_json = excluded.mirrors_json,
+               keywords_json = excluded.keywords_json,
+               embedding_blob = excluded.embedding_blob",
+            params![
+                input.url,
+                input.domain,
+                input.title,
+                input.body_text,
+                input.content_category,
+                input.language,
+                now,
+                input.dup_group,
+                mirrors_json,
+                keywords_json,
+                emb_blob
+            ],
+        )?;
+
+        let page_id: i64 =
+            tx.query_row("SELECT id FROM pages WHERE url = ?1", params![input.url], |r| {
+                r.get(0)
+            })?;
+
+        for ent in &input.entities {
+            let norm = ent.entity_value.to_lowercase();
+            tx.execute(
+                "INSERT INTO entities (page_id, domain, entity_type, entity_value, entity_value_lower, first_seen_at, last_seen_at, sighting_count, still_present)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 1, 1)
+                 ON CONFLICT(page_id, entity_type, entity_value_lower) DO UPDATE SET
+                   last_seen_at = excluded.last_seen_at,
+                   sighting_count = entities.sighting_count + 1,
+                   still_present = 1",
+                params![page_id, input.domain, ent.entity_type, ent.entity_value, norm, now],
+            )?;
+        }
+
+        for h in &input.email_hashes {
+            tx.execute(
+                "INSERT INTO breach_hashes (email_hash, first_seen_at, last_seen_at, sighting_count)
+                 VALUES (?1, ?2, ?2, 1)
+                 ON CONFLICT(email_hash) DO UPDATE SET
+                   last_seen_at = excluded.last_seen_at,
+                   sighting_count = breach_hashes.sighting_count + 1",
+                params![h, now],
+            )?;
+        }
+
+        if !input.prices.is_empty() {
+            tx.execute("DELETE FROM marketplace_prices WHERE page_id = ?1", params![page_id])?;
+            for p in &input.prices {
+                tx.execute(
+                    "INSERT INTO marketplace_prices (page_id, domain, currency, amount, recorded_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![page_id, input.domain, p.currency, p.amount, now],
+                )?;
+            }
+        }
+
+        tx.commit()?;
+
+        Ok(IndexedPageDoc {
+            page_id: page_id as u64,
+            url: input.url,
+            domain: input.domain,
+            title: input.title,
+            body_text: input.body_text,
+            content_category: input.content_category,
+            language: input.language,
+            dup_group: input.dup_group,
+            keywords: keywords_joined,
+        })
+    }
+
+    pub fn seed_demo(&self, tantivy: &TantivyStore) -> Result<()> {
+        let now = Utc::now();
+        let hours_ago = |h: i64| (now - Duration::hours(h)).to_rfc3339();
+        let days_ago = |d: i64| (now - Duration::days(d)).to_rfc3339();
+
+        let seed_domains = vec![
+            ("ddg7wx34l2k6q9z4a2m5r8x7p3n6v2b4c8d9e1f2g3h4j5k6l7m8n9o.onion", "DuckDuckGo Onion Search Mirror", "legitimate", 180, 2, true, "verified", Some("Clean search interface on light canvas with privacy policy link.")),
+            ("protonmailrmez3lotccipshtkleegetolb73fuirgj7r4o4vfu7ozyd.onion", "Proton Mail Official Onion Portal", "legitimate", 240, 1, true, "verified", Some("Encrypted email sign-in portal with PGP verification notice.")),
+            ("torforumv2x9k4p8m3r7t2w5y8z1c4v6b9n2m5k8j3h6g9f2d5s8a1.onion", "Dread Security & OpSec Community Forum", "forum", 120, 4, true, "verified", Some("Threaded discussion board covering Tor hardening, PGP verification, and market advisories.")),
+            ("nexusmkt7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f.onion", "Nexus Digital Goods & Escrow Bazaar", "illicit-marketplace", 65, 6, true, "verified", Some("Multi-vendor marketplace displaying Monero escrow listings and vendor PGP keys.")),
+            ("leakvault4p9m2k7r5x8z1c3v6b9n2m4k7j5h8g2f4d6s9a1q3w5e7.onion", "CorpDump Archive — Q3 Credential & Database Leaks", "confirmed-leak", 32, 3, true, "verified", Some("Index of breached corporate SQL dumps, employee directories, and API tokens.")),
+            ("lockbit7z9x4c2v8b6n1m3k5j7h9g2f4d6s8a1q3w5e7r9t2y4u6i8.onion", "LockBit Threat Blog & Disclosure Mirrors", "confirmed-leak", 90, 5, true, "verified", Some("Countdown timers and extortion disclosure posts listing victim organizations.")),
+            ("cardzone5w8e2r4t6y9u1i3o5p7a9s2d4f6g8h1j3k5l7z9x2c4v6b8.onion", "CardZone Fullz & BIN Verification Shop", "fraud-risk", 45, 11, false, "dead", Some("Automated carding storefront with balance checker and BTC/XMR top-up.")),
+            ("xmrswap3q7w9e2r4t6y8u1i3o5p7a9s2d4f6g8h1j3k5l7z9x2c4v6b8.onion", "ZeroTrace Monero & Bitcoin CoinJoin Mixer", "exit-scam-suspect", 28, 14, true, "verified", Some("Non-custodial swap claim page with several unverified clone mirrors.")),
+            ("exploitbay8z1x3c5v7b9n2m4k6j8h1g3f5d7s9a2q4w6e8r1t3y5u7.onion", "ZeroDay Broker — Enterprise RCE & VPN Access", "hacking-services-risk", 50, 8, true, "verified", Some("Listings referencing recent Fortinet, Ivanti, and Exchange CVEs with escrow.")),
+            ("breachhub6n2m4k8j1h3g5f7d9s2a4q6w8e1r3t5y7u9i2o4p6a8s1d3.onion", "BreachHub — Threat Intel & Stealer Logs Forum", "confirmed-leak", 41, 7, true, "verified", Some("Forum section sharing RedLine/Lumma stealer log previews and domain lists.")),
+            ("clonephish1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4.onion", "Tor Hosting — Default Parked Wallet Kit", "phishing-clone-suspect", 15, 9, true, "verified", Some("Generic cloned webmail/wallet seed login template deployed across multiple hosts.")),
+            ("clonephish2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5.onion", "Tor Hosting — Default Parked Wallet Kit", "phishing-clone-suspect", 14, 10, true, "verified", Some("Identical cloned wallet seed phishing page.")),
+            ("clonephish3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6.onion", "Tor Hosting — Default Parked Wallet Kit", "phishing-clone-suspect", 12, 12, false, "dead", Some("Identical cloned wallet seed phishing page.")),
+            ("propublica3r6b45q8n9k2m5v7x1c4z8l3j6h9g2f5d8s1a4q7w2e5r8.onion", "ProPublica Investigative Journalism Onion", "legitimate", 310, 3, true, "verified", Some("Public-interest newsroom mirror accessible over Tor.")),
+            ("parkednode1a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f.onion", "OnionHost v3 — Default Parking Page", "unrated", 20, 4, true, "pending", Some("Standard web server default landing page.")),
+            ("parkednode2b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a.onion", "OnionHost v3 — Default Parking Page", "unrated", 19, 6, true, "pending", Some("Standard web server default landing page.")),
+            ("parkednode3c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b.onion", "OnionHost v3 — Default Parking Page", "unrated", 18, 8, false, "pending", Some("Standard web server default landing page.")),
+            ("suppressedcsam9z9x9c9v9b9n9m9k9j9h9g9f9d9s9a9q9w9e9r9t9.onion", "Suppressed Domain Placeholder", "csam-confirmed", 10, 20, false, "dead", None),
+        ];
+
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+
+            for (host, title, rating, d_ago, h_ago, up, disc, pdesc) in &seed_domains {
+                tx.execute(
+                    "INSERT OR IGNORE INTO domains (host, title, safety_rating, first_seen_at, last_seen_at, is_up, discovery_status, preview_description)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![host, title, rating, days_ago(*d_ago), hours_ago(*h_ago), if *up { 1 } else { 0 }, disc, pdesc],
+                )?;
+            }
+
+            let nexus_mirrors = serde_json::to_string(&vec![MirrorLink {
+                domain: "nexusmkt2mirror99887766554433221100aabbccddeeff11223344.onion".to_string(),
+                url: "http://nexusmkt2mirror99887766554433221100aabbccddeeff11223344.onion/listings/monero-escrow".to_string(),
+            }])?;
+
+            let pages: Vec<(&str, &str, &str, &str, &str, i64, i64, Option<&str>, String, Vec<&str>)> = vec![
+                ("http://ddg7wx34l2k6q9z4a2m5r8x7p3n6v2b4c8d9e1f2g3h4j5k6l7m8n9o.onion/", "ddg7wx34l2k6q9z4a2m5r8x7p3n6v2b4c8d9e1f2g3h4j5k6l7m8n9o.onion", "DuckDuckGo Onion Search — Privacy Simplified", "DuckDuckGo hidden service search interface over Tor. No tracking, no search history logging, and encrypted connection verification via official onion address.", "legitimate-mirror", 30, 2, None, "[]".into(), vec!["search", "privacy", "tor", "onion", "duckduckgo", "verified"]),
+                ("http://protonmailrmez3lotccipshtkleegetolb73fuirgj7r4o4vfu7ozyd.onion/login", "protonmailrmez3lotccipshtkleegetolb73fuirgj7r4o4vfu7ozyd.onion", "Proton Mail — Encrypted Email Onion Service", "Official Proton Mail Tor hidden service for end-to-end encrypted email access, PGP key management, and two-factor hardware key authentication.", "legitimate-mirror", 22, 1, None, "[]".into(), vec!["email", "proton", "pgp", "encryption", "security", "privacy"]),
+                ("http://propublica3r6b45q8n9k2m5v7x1c4z8l3j6h9g2f5d8s1a4q7w2e5r8.onion/", "propublica3r6b45q8n9k2m5v7x1c4z8l3j6h9g2f5d8s1a4q7w2e5r8.onion", "ProPublica — Investigative Journalism & SecureDrop", "Independent investigative journalism covering cybersecurity, corporate accountability, and SecureDrop whistleblowing instructions over Tor Browser.", "legitimate-mirror", 10, 3, None, "[]".into(), vec!["news", "journalism", "securedrop", "whistleblower", "research"]),
+                ("http://torforumv2x9k4p8m3r7t2w5y8z1c4v6b9n2m5k8j3h6g9f2d5s8a1.onion/d/opsec/pgpkey-guide", "torforumv2x9k4p8m3r7t2w5y8z1c4v6b9n2m5k8j3h6g9f2d5s8a1.onion", "Dread /d/OpSec — Verifying Onion Mirrors & PGP Signatures", "Community guide explaining how to verify signed mirror lists with GPG, detect exit-scam phishing clones, and configure Tor Browser security level to Safest.", "forum", 5, 4, None, "[]".into(), vec!["opsec", "pgp", "tor", "mirrors", "phishing", "forum", "security"]),
+                ("http://nexusmkt7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f.onion/listings/monero-escrow", "nexusmkt7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f.onion", "Nexus Bazaar — Vendor Directory & Monero Multi-Sig Escrow", "Marketplace index listing digital goods, counterfeit documents, and hardware security keys. Accepts XMR and BTC multisig escrow; active mirror verification required.", "marketplace", 4, 6, Some("a1b2c3d4e5f60718"), nexus_mirrors, vec!["marketplace", "monero", "xmr", "btc", "escrow", "vendor", "counterfeit"]),
+                ("http://leakvault4p9m2k7r5x8z1c3v6b9n2m4k7j5h8g2f4d6s9a1q3w5e7.onion/dumps/q3-saas-breach", "leakvault4p9m2k7r5x8z1c3v6b9n2m4k7j5h8g2f4d6s9a1q3w5e7.onion", "CorpDump Archive — Q3 SaaS Customer & Employee Export", "Leaked CSV sample containing corporate contacts such as j.miller@acme-corp.org and support phone +1-415-555-0194 alongside hashed credentials and AWS key fragments.", "leak-dump", 3, 3, None, "[]".into(), vec!["leak", "breach", "credentials", "database", "sql", "dump", "email"]),
+                ("http://lockbit7z9x4c2v8b6n1m3k5j7h9g2f4d6s8a1q3w5e7r9t2y4u6i8.onion/posts/meridian-logistics", "lockbit7z9x4c2v8b6n1m3k5j7h9g2f4d6s8a1q3w5e7r9t2y4u6i8.onion", "LockBit Disclosure — Meridian Freight & Logistics (420 GB)", "Ransomware leak post claiming 420 GB of internal finance records, HR payroll spreadsheets, and Active Directory backups exfiltrated prior to encryption.", "ransomware", 2, 5, None, "[]".into(), vec!["ransomware", "lockbit", "extortion", "leak", "victim", "logistics"]),
+                ("http://cardzone5w8e2r4t6y9u1i3o5p7a9s2d4f6g8h1j3k5l7z9x2c4v6b8.onion/catalog", "cardzone5w8e2r4t6y9u1i3o5p7a9s2d4f6g8h1j3k5l7z9x2c4v6b8.onion", "CardZone — Automated Fullz, CVV & BIN Storefront", "Automated carding shop advertising high-balance BINs, SSN/DOB records (sample 123-45-6789), and Bitcoin deposit addresses with instant balance check claims.", "carding", 9, 11, None, "[]".into(), vec!["carding", "fraud", "bin", "cvv", "bitcoin", "btc"]),
+                ("http://xmrswap3q7w9e2r4t6y8u1i3o5p7a9s2d4f6g8h1j3k5l7z9x2c4v6b8.onion/", "xmrswap3q7w9e2r4t6y8u1i3o5p7a9s2d4f6g8h1j3k5l7z9x2c4v6b8.onion", "ZeroTrace Instant BTC-to-XMR CoinJoin & Mixing Service", "Non-KYC cryptocurrency mixer advertising zero-log Bitcoin tumbling and instant Monero liquidity pools. Multiple community warnings cite withheld withdrawals.", "crypto-services", 6, 14, None, "[]".into(), vec!["crypto", "bitcoin", "btc", "monero", "xmr", "mixer", "swap"]),
+                ("http://exploitbay8z1x3c5v7b9n2m4k6j8h1g3f5d7s9a2q4w6e8r1t3y5u7.onion/threads/cve-2026-21904", "exploitbay8z1x3c5v7b9n2m4k6j8h1g3f5d7s9a2q4w6e8r1t3y5u7.onion", "ZeroDay Broker — CVE-2026-21904 Edge VPN Pre-Auth RCE", "Threat actor offering proof-of-concept exploit chain targeting CVE-2026-21904 and CVE-2025-48312 SSL VPN appliances for Monero escrow.", "hacking-services", 1, 8, None, "[]".into(), vec!["cve", "exploit", "rce", "vpn", "hacking", "zeroday", "xmr"]),
+                ("http://breachhub6n2m4k8j1h3g5f7d9s2a4q6w8e1r3t5y7u9i2o4p6a8s1d3.onion/stealer-logs", "breachhub6n2m4k8j1h3g5f7d9s2a4q6w8e1r3t5y7u9i2o4p6a8s1d3.onion", "BreachHub — Infostealer Session Logs & Corporate SSO Access", "Forum thread indexing fresh LummaC2 and RedLine stealer archives, browser session cookies, and Telegram bot endpoints for distribution.", "breach-forum", 2, 7, None, "[]".into(), vec!["breach", "forum", "stealer", "logs", "cookies", "telegram"]),
+                ("http://clonephish1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4.onion/wallet-restore", "clonephish1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4.onion", "Tor Wallet Recovery — Enter 12-Word Mnemonic Seed Phrase", "Urgent wallet verification notice claiming your Electrum or Bitcoin wallet requires immediate seed phrase synchronization to avoid fund lock.", "fraud", 5, 9, Some("f4e3d2c1b0a98765"), "[]".into(), vec!["phishing", "fraud", "wallet", "seed", "bitcoin", "clone"]),
+                ("http://clonephish2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5.onion/wallet-restore", "clonephish2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5.onion", "Tor Wallet Recovery — Enter 12-Word Mnemonic Seed Phrase", "Urgent wallet verification notice claiming your Electrum or Bitcoin wallet requires immediate seed phrase synchronization to avoid fund lock.", "fraud", 4, 10, Some("f4e3d2c1b0a98765"), "[]".into(), vec!["phishing", "fraud", "wallet", "seed", "bitcoin", "clone"]),
+                ("http://clonephish3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6.onion/wallet-restore", "clonephish3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6.onion", "Tor Wallet Recovery — Enter 12-Word Mnemonic Seed Phrase", "Urgent wallet verification notice claiming your Electrum or Bitcoin wallet requires immediate seed phrase synchronization to avoid fund lock.", "fraud", 3, 12, Some("f4e3d2c1b0a98765"), "[]".into(), vec!["phishing", "fraud", "wallet", "seed", "bitcoin", "clone"]),
+                ("http://parkednode1a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f.onion/", "parkednode1a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f.onion", "OnionHost v3 — Default Parking Page", "Welcome to OnionHost v3. This hidden service slot has been provisioned and is awaiting site deployment.", "other", 20, 4, Some("c0ffee1234567890"), "[]".into(), vec!["hosting", "parking", "onionhost"]),
+                ("http://parkednode2b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a.onion/", "parkednode2b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a.onion", "OnionHost v3 — Default Parking Page", "Welcome to OnionHost v3. This hidden service slot has been provisioned and is awaiting site deployment.", "other", 19, 6, Some("c0ffee1234567890"), "[]".into(), vec!["hosting", "parking", "onionhost"]),
+                ("http://parkednode3c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b.onion/", "parkednode3c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b.onion", "OnionHost v3 — Default Parking Page", "Welcome to OnionHost v3. This hidden service slot has been provisioned and is awaiting site deployment.", "other", 18, 8, Some("c0ffee1234567890"), "[]".into(), vec!["hosting", "parking", "onionhost"]),
+                ("http://nexusmkt7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f.onion/listings/counterfeit-docs", "nexusmkt7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f.onion", "Counterfeit KYC Templates & Scan Packs", "Digital scan packs and high-resolution identity templates sold for cryptocurrency escrow.", "counterfeits", 7, 16, Some("a1b2c3d4e5f60718"), "[]".into(), vec!["counterfeit", "kyc", "marketplace", "documents"]),
+                ("http://suppressedcsam9z9x9c9v9b9n9m9k9j9h9g9f9d9s9a9q9w9e9r9t9.onion/hidden", "suppressedcsam9z9x9c9v9b9n9m9k9j9h9g9f9d9s9a9q9w9e9r9t9.onion", "Suppressed Content Entry", "Internal suppressed record that must never be returned in public endpoints.", "csam", 2, 20, Some("f4e3d2c1b0a98765"), "[]".into(), vec!["suppressed"]),
+            ];
+
+            for (url, dom, title, body, cat, pub_d, crawl_h, dup, mirrors_json, kws) in pages {
+                let emb = encode_embedding(&embed_text(&format!("{title} {body}")));
+                let kws_json = serde_json::to_string(&kws)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO pages (url, domain, title, body_text, content_category, language, published_at, crawled_at, dup_group, mirrors_json, keywords_json, embedding_blob)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'en', ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![url, dom, title, body, cat, days_ago(pub_d), hours_ago(crawl_h), dup, mirrors_json, kws_json, emb],
+                )?;
+            }
+
+            let entities = vec![
+                ("http://cardzone5w8e2r4t6y9u1i3o5p7a9s2d4f6g8h1j3k5l7z9x2c4v6b8.onion/catalog", "cardzone5w8e2r4t6y9u1i3o5p7a9s2d4f6g8h1j3k5l7z9x2c4v6b8.onion", "btc", "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh", 9, 11, 4),
+                ("http://xmrswap3q7w9e2r4t6y8u1i3o5p7a9s2d4f6g8h1j3k5l7z9x2c4v6b8.onion/", "xmrswap3q7w9e2r4t6y8u1i3o5p7a9s2d4f6g8h1j3k5l7z9x2c4v6b8.onion", "btc", "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh", 6, 14, 2),
+                ("http://exploitbay8z1x3c5v7b9n2m4k6j8h1g3f5d7s9a2q4w6e8r1t3y5u7.onion/threads/cve-2026-21904", "exploitbay8z1x3c5v7b9n2m4k6j8h1g3f5d7s9a2q4w6e8r1t3y5u7.onion", "cve", "CVE-2026-21904", 1, 2, 5),
+                ("http://exploitbay8z1x3c5v7b9n2m4k6j8h1g3f5d7s9a2q4w6e8r1t3y5u7.onion/threads/cve-2026-21904", "exploitbay8z1x3c5v7b9n2m4k6j8h1g3f5d7s9a2q4w6e8r1t3y5u7.onion", "cve", "CVE-2025-48312", 4, 8, 3),
+                ("http://leakvault4p9m2k7r5x8z1c3v6b9n2m4k7j5h8g2f4d6s9a1q3w5e7.onion/dumps/q3-saas-breach", "leakvault4p9m2k7r5x8z1c3v6b9n2m4k7j5h8g2f4d6s9a1q3w5e7.onion", "ip", "185.220.101.47", 3, 3, 2),
+                ("http://nexusmkt7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f.onion/listings/monero-escrow", "nexusmkt7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f.onion", "xmr", "44AFFq5kSiGBoZ4NMDwYtN18obc8AemS33DBLWs3H7otXft3XjrpDtQGv7SqSsaBYBb98uNbr2VBBEt7f2wfn3RVGQBEP3A", 4, 6, 3),
+            ];
+            for (url, dom, etype, eval, fd, lh, scount) in entities {
+                let pid: i64 = tx.query_row("SELECT id FROM pages WHERE url = ?1", params![url], |r| r.get(0))?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO entities (page_id, domain, entity_type, entity_value, entity_value_lower, first_seen_at, last_seen_at, sighting_count, still_present)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)",
+                    params![pid, dom, etype, eval, eval.to_lowercase(), days_ago(fd), hours_ago(lh), scount],
+                )?;
+            }
+
+            let breaches = vec![
+                ("exposed@example.com", 42, 4, 3),
+                ("j.miller@acme-corp.org", 19, 3, 2),
+                ("admin@meridian-freight.example", 60, 45, 1),
+            ];
+            for (em, fd, ld, sc) in breaches {
+                tx.execute(
+                    "INSERT OR IGNORE INTO breach_hashes (email_hash, first_seen_at, last_seen_at, sighting_count) VALUES (?1, ?2, ?3, ?4)",
+                    params![hash_email(em), days_ago(fd), days_ago(ld), sc],
+                )?;
+            }
+
+            let victims = vec![
+                ("lockbit3", "Meridian Freight & Logistics Corp", hours_ago(5), "420 GB archive claimed: finance ledgers, customs manifests, and employee HR records.", "https://www.ransomlook.io/group/lockbit3"),
+                ("akira", "NorthStar Precision Manufacturing", hours_ago(14), "CAD schematics, vendor contracts, and Active Directory export listed for negotiation.", "https://www.ransomlook.io/group/akira"),
+                ("play", "Harborview Regional Health Clinic", days_ago(1), "Patient intake schedules, billing records, and internal compliance documents claimed.", "https://www.ransomlook.io/group/play"),
+                ("ransomhub", "Kestrel Cloud Infrastructure Ltd", days_ago(2), "Customer tenant metadata, DevOps runbooks, and internal SSH certificates.", "https://www.ransomlook.io/group/ransomhub"),
+                ("lockbit3", "Alderwood Municipal Utilities", days_ago(3), "SCADA maintenance PDFs and procurement bids published after countdown expiry.", "https://www.ransomlook.io/group/lockbit3"),
+                ("clop", "Vanguard Financial Advisory Group", days_ago(4), "Managed file transfer appliance exfiltration involving tax filings and audit memos.", "https://www.ransomlook.io/group/clop"),
+                ("akira", "Solstice Biotech Labs", days_ago(5), "Research grant proposals and clinical partner contact sheets.", "https://www.ransomlook.io/group/akira"),
+                ("blackbasta", "Crestline Automotive Supply", days_ago(6), "ERP exports, supplier banking invoices, and plant network diagrams.", "https://www.ransomlook.io/group/blackbasta"),
+            ];
+            for (g, v, dt, desc, link) in victims {
+                tx.execute(
+                    "INSERT OR IGNORE INTO ransomware_victims (group_name, victim_name, discovered_at, description, link, magnet) VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+                    params![g, v, dt, desc, link],
+                )?;
+            }
+
+            let tg_posts = vec![
+                ("ransomwatch_feed", "4182", hours_ago(2), "https://t.me/ransomwatch_feed/4182", "New disclosure mirror observed for LockBit listing Meridian Freight & Logistics; secondary file-share node active at [link: lockbit7z9x4c2v8b6n1m3k5j7h9g2f4d6s8a1q3w5e7r9t2y4u6i8.onion]."),
+                ("breachalerts_pub", "1904", hours_ago(7), "https://t.me/breachalerts_pub/1904", "Q3 SaaS customer dump reposted across two breach forums; sample contact j******@acme-corp.org masked before indexing."),
+                ("cve_chatter_ops", "882", days_ago(1), "https://t.me/cve_chatter_ops/882", "Active scanning chatter for CVE-2026-21904 edge VPN appliances spotted across dark-web broker threads. Patch advisory available via [link: nvd.nist.gov]."),
+                ("ransomwatch_feed", "4160", days_ago(2), "https://t.me/ransomwatch_feed/4160", "Akira group added NorthStar Precision Manufacturing to leak portal; countdown set to 96h."),
+                ("breachalerts_pub", "1889", days_ago(4), "https://t.me/breachalerts_pub/1889", "LummaC2 infostealer affiliate panel rotated domains; updated C2 IOCs extracted into threat feed."),
+                ("cve_chatter_ops", "810", days_ago(11), "https://t.me/cve_chatter_ops/810", "Older discussion thread referencing CVE-2025-48312 SSL VPN pre-auth bypass PoC."),
+                ("ransomwatch_feed", "4145", days_ago(3), "https://t.me/ransomwatch_feed/4145", "RansomHub mirror infrastructure rotated to a new v3 onion address with updated PGP contact key."),
+            ];
+            for (ch, eid, dt, url, snip) in tg_posts {
+                tx.execute(
+                    "INSERT OR IGNORE INTO telegram_posts (channel, external_id, posted_at, url, snippet) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![ch, eid, dt, url, snip],
+                )?;
+            }
+
+            let nexus_pid: i64 = tx.query_row(
+                "SELECT id FROM pages WHERE url = 'http://nexusmkt7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f.onion/listings/monero-escrow'",
+                [],
+                |r| r.get(0),
+            )?;
+            let card_pid: i64 = tx.query_row(
+                "SELECT id FROM pages WHERE url = 'http://cardzone5w8e2r4t6y9u1i3o5p7a9s2d4f6g8h1j3k5l7z9x2c4v6b8.onion/catalog'",
+                [],
+                |r| r.get(0),
+            )?;
+            let exp_pid: i64 = tx.query_row(
+                "SELECT id FROM pages WHERE url = 'http://exploitbay8z1x3c5v7b9n2m4k6j8h1g3f5d7s9a2q4w6e8r1t3y5u7.onion/threads/cve-2026-21904'",
+                [],
+                |r| r.get(0),
+            )?;
+
+            let prices: Vec<(i64, &str, &str, f64)> = vec![
+                (nexus_pid, "nexusmkt7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f.onion", "USD", 12.0),
+                (nexus_pid, "nexusmkt7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f.onion", "USD", 184.5),
+                (nexus_pid, "nexusmkt7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f.onion", "USD", 2400.0),
+                (nexus_pid, "nexusmkt7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f.onion", "XMR", 0.08),
+                (nexus_pid, "nexusmkt7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f.onion", "XMR", 1.15),
+                (nexus_pid, "nexusmkt7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f.onion", "XMR", 14.2),
+                (card_pid, "cardzone5w8e2r4t6y9u1i3o5p7a9s2d4f6g8h1j3k5l7z9x2c4v6b8.onion", "USD", 8.5),
+                (card_pid, "cardzone5w8e2r4t6y9u1i3o5p7a9s2d4f6g8h1j3k5l7z9x2c4v6b8.onion", "USD", 42.0),
+                (card_pid, "cardzone5w8e2r4t6y9u1i3o5p7a9s2d4f6g8h1j3k5l7z9x2c4v6b8.onion", "USD", 350.0),
+                (exp_pid, "exploitbay8z1x3c5v7b9n2m4k6j8h1g3f5d7s9a2q4w6e8r1t3y5u7.onion", "BTC", 0.05),
+                (exp_pid, "exploitbay8z1x3c5v7b9n2m4k6j8h1g3f5d7s9a2q4w6e8r1t3y5u7.onion", "BTC", 0.42),
+                (exp_pid, "exploitbay8z1x3c5v7b9n2m4k6j8h1g3f5d7s9a2q4w6e8r1t3y5u7.onion", "BTC", 1.85),
+            ];
+            for (pid, dom, cur, amt) in prices {
+                tx.execute(
+                    "INSERT INTO marketplace_prices (page_id, domain, currency, amount, recorded_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![pid, dom, cur, amt, hours_ago(6)],
+                )?;
+            }
+
+            tx.commit()?;
+        }
+
+        self.rebuild_tantivy_from_db(tantivy)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_db_seed_suppression_search_and_tools() {
+        let db = Db::open_in_memory().unwrap();
+        let tantivy = TantivyStore::open_in_ram().unwrap();
+        db.seed_demo(&tantivy).unwrap();
+
+        let stats = db.get_stats().unwrap();
+        assert_eq!(stats["domain_count"].as_u64().unwrap(), 17);
+
+        // Suppressed domain must never leak via search, entity search, or domain lookup
+        let sup = db
+            .search_pages(&tantivy, Some("Suppressed Content Entry"), None, None, 20, 0, false)
+            .unwrap();
+        assert_eq!(sup["total"].as_u64().unwrap(), 0);
+        assert!(db
+            .get_domain_summary("suppressedcsam9z9x9c9v9b9n9m9k9j9h9g9f9d9s9a9q9w9e9r9t9.onion")
+            .unwrap()
+            .is_none());
+
+        // PII redaction in search snippets
+        let res = db
+            .search_pages(&tantivy, Some("SaaS"), None, None, 20, 0, false)
+            .unwrap();
+        assert_eq!(res["count"].as_u64().unwrap(), 1);
+        let snippet = res["results"][0]["snippet"].as_str().unwrap();
+        assert!(!snippet.contains("j.miller@acme-corp.org"));
+        assert!(!snippet.contains("415-555-0194"));
+
+        // Clone cluster + clone: query
+        let clusters = db.get_clusters(3, None, "hosts", 30, 0).unwrap();
+        assert!(clusters["total"].as_u64().unwrap() >= 2);
+
+        let clone_res = db
+            .search_pages(&tantivy, Some("clone:f4e3d2c1b0a98765"), None, None, 20, 0, false)
+            .unwrap();
+        assert_eq!(clone_res["total"].as_u64().unwrap(), 3);
+
+        // Breach check & entity email
+        let hit = db.check_breach("exposed@example.com").unwrap();
+        assert_eq!(hit["found"], json!(true));
+        let clean = db.check_breach("nobody@example.org").unwrap();
+        assert_eq!(clean["found"], json!(false));
+
+        // Watchlist retro-hunt
+        let w = db.create_watchlist("Meridian", "https://example.com/hook").unwrap();
+        assert!(w["retro_hunt_matches"].as_u64().unwrap() >= 1);
+        assert_eq!(
+            db.delete_watchlist(w["unsubscribe_token"].as_str().unwrap()).unwrap()["removed"],
+            json!(true)
+        );
+    }
+}

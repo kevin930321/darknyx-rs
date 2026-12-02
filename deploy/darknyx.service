@@ -1,0 +1,28 @@
+[Unit]
+Description=DarkNyx Standalone Rust Threat Intelligence & Dark Web Search Engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=darknyx
+Group=darknyx
+WorkingDirectory=/opt/darknyx
+EnvironmentFile=/opt/darknyx/.env
+ExecStart=/opt/darknyx/darknyx serve
+Restart=always
+RestartSec=5
+
+# Safe resource caps for < 8GB RAM VPS
+MemoryMax=1536M
+LimitNOFILE=65536
+
+# Systemd hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/darknyx/data
+
+[Install]
+WantedBy=multi-user.target
