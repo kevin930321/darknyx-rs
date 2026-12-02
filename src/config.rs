@@ -19,6 +19,7 @@ pub struct Config {
     pub rate_limit_per_minute: usize,
     pub rate_limit_daily_search: usize,
     pub seed_demo_if_empty: bool,
+    pub dead_domain_purge_days: i64,
 }
 
 impl Config {
@@ -108,6 +109,12 @@ impl Config {
             .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(true);
 
+        let dead_domain_purge_days = env::var("DEAD_DOMAIN_PURGE_DAYS")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(30)
+            .max(0);
+
         Self {
             host,
             port,
@@ -125,6 +132,7 @@ impl Config {
             rate_limit_per_minute,
             rate_limit_daily_search,
             seed_demo_if_empty,
+            dead_domain_purge_days,
         }
     }
 }

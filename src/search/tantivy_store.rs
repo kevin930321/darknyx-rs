@@ -179,6 +179,20 @@ impl TantivyStore {
         Ok(())
     }
 
+    pub fn delete_domains(&self, hosts: &[String]) -> Result<()> {
+        if hosts.is_empty() {
+            return Ok(());
+        }
+        let mut writer = self.writer.lock().expect("tantivy writer mutex poisoned");
+        for host in hosts {
+            writer.delete_term(Term::from_field_text(self.f_domain, host));
+        }
+        writer.commit()?;
+        drop(writer);
+        self.reader.reload()?;
+        Ok(())
+    }
+
     pub fn search(
         &self,
         q_text: &str,
@@ -369,5 +383,11 @@ mod tests {
         assert_eq!(total, 1);
         assert_eq!(hits[0].page_id, 1);
         assert!(hits[0].snippet_html.contains("<em>Encrypted</em>") || hits[0].snippet_html.contains("Encrypted"));
+
+        store.delete_domains(&["good.onion".to_string()]).unwrap();
+        let (after_del, _) = store
+            .search("encrypted", None, None, None, &suppressed, 20, 0)
+            .unwrap();
+        assert_eq!(after_del, 0);
     }
 }

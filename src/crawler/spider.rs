@@ -88,6 +88,13 @@ pub async fn run_crawl_cycle(
     if !indexed_docs.is_empty() {
         tantivy.upsert_batch(&indexed_docs)?;
     }
+    let purged = db.purge_dead_domains(tantivy, config.dead_domain_purge_days)?;
+    if purged > 0 {
+        info!(
+            "Purged {purged} dead domain(s) offline for more than {} days",
+            config.dead_domain_purge_days
+        );
+    }
     info!("Crawl cycle completed: {count} pages indexed");
     Ok(count)
 }

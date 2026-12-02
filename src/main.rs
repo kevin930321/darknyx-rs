@@ -50,6 +50,11 @@ enum Commands {
     },
     /// Fetch latest RansomLook victims and public Telegram posts
     SyncIntel,
+    /// Delete domains (and their indexed pages) that have been offline longer than N days (default: DEAD_DOMAIN_PURGE_DAYS / 30)
+    PurgeDead {
+        #[arg(long)]
+        days: Option<i64>,
+    },
 }
 
 #[tokio::main]
@@ -92,6 +97,11 @@ async fn main() -> Result<()> {
                     0
                 });
             info!("Intel sync complete: {victims} new ransomware victims, {tg} new Telegram posts.");
+        }
+        Commands::PurgeDead { days } => {
+            let max_days = days.unwrap_or(config.dead_domain_purge_days);
+            let purged = db.purge_dead_domains(&tantivy, max_days)?;
+            info!("Purged {purged} dead domain(s) offline for more than {max_days} days.");
         }
         Commands::Serve { no_scheduler } => {
             if config.seed_demo_if_empty && db.is_empty()? {

@@ -1684,6 +1684,51 @@ impl Db {
         Ok(())
     }
 
+    pub fn purge_dead_domains(&self, tantivy: &TantivyStore, max_offline_days: i64) -> Result<usize> {
+        if max_offline_days <= 0 {
+            return Ok(0);
+        }
+        let cutoff = Utc::now() - Duration::days(max_offline_days);
+
+        let hosts_to_delete: Vec<String> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT host, last_seen_at
+                 FROM domains
+                 WHERE is_up = 0 AND safety_rating != 'csam-confirmed'",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut expired = Vec::new();
+            for row in rows {
+                let (host, last_seen_at) = row?;
+                if let Ok(dt) = DateTime::parse_from_rfc3339(&last_seen_at) {
+                    if dt.with_timezone(&Utc) < cutoff {
+                        expired.push(host);
+                    }
+                }
+            }
+            expired
+        };
+
+        if hosts_to_delete.is_empty() {
+            return Ok(0);
+        }
+
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            for host in &hosts_to_delete {
+                tx.execute("DELETE FROM domains WHERE host = ?1", params![host])?;
+            }
+            tx.commit()?;
+        }
+
+        tantivy.delete_domains(&hosts_to_delete)?;
+        Ok(hosts_to_delete.len())
+    }
+
     pub fn register_seed_domain(&self, host: &str) -> Result<()> {
         let now = now_iso();
         let conn = self.conn.lock().unwrap();
@@ -2048,5 +2093,96 @@ mod tests {
             db.delete_watchlist(w["unsubscribe_token"].as_str().unwrap()).unwrap()["removed"],
             json!(true)
         );
+    }
+
+    #[test]
+    fn test_purge_dead_domains_respects_30_day_cutoff_and_cascades() {
+        let db = Db::open_in_memory().unwrap();
+        let tantivy = TantivyStore::open_in_ram().unwrap();
+
+        let insert_site = |host: &str, title: &str, rating: &str| {
+            let doc = db
+                .upsert_crawled_page(UpsertPageInput {
+                    url: format!("http://{host}/"),
+                    domain: host.to_string(),
+                    title: title.to_string(),
+                    body_text: format!("searchable marker {title}"),
+                    content_category: "other".to_string(),
+                    language: "en".to_string(),
+                    safety_rating: rating.to_string(),
+                    dup_group: None,
+                    mirrors: Vec::new(),
+                    keywords: vec!["marker".to_string()],
+                    entities: vec![UpsertEntity {
+                        entity_type: "cve".to_string(),
+                        entity_value: "CVE-2026-99999".to_string(),
+                    }],
+                    email_hashes: Vec::new(),
+                    prices: vec![UpsertPrice {
+                        currency: "USD".to_string(),
+                        amount: 10.0,
+                    }],
+                    discovery_status: "verified".to_string(),
+                })
+                .unwrap();
+            tantivy.upsert_batch(&[doc]).unwrap();
+        };
+
+        let old_dead = "olddead1111111111111111111111111111111111111111111111111.onion";
+        let recent_dead = "recentdead2222222222222222222222222222222222222222222222.onion";
+        let old_alive = "oldalive333333333333333333333333333333333333333333333333.onion";
+        let old_suppressed = "oldsuppressed44444444444444444444444444444444444444444444.onion";
+
+        insert_site(old_dead, "OldDeadSite", "unrated");
+        insert_site(recent_dead, "RecentDeadSite", "unrated");
+        insert_site(old_alive, "OldAliveSite", "unrated");
+        insert_site(old_suppressed, "OldSuppressedSite", "csam-confirmed");
+
+        let days_31 = (Utc::now() - Duration::days(31)).to_rfc3339();
+        let days_10 = (Utc::now() - Duration::days(10)).to_rfc3339();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE domains SET is_up = 0, discovery_status = 'dead', last_seen_at = ?1 WHERE host = ?2",
+                params![days_31, old_dead],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE domains SET is_up = 0, discovery_status = 'dead', last_seen_at = ?1 WHERE host = ?2",
+                params![days_10, recent_dead],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE domains SET is_up = 1, last_seen_at = ?1 WHERE host = ?2",
+                params![days_31, old_alive],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE domains SET is_up = 0, discovery_status = 'dead', last_seen_at = ?1 WHERE host = ?2",
+                params![days_31, old_suppressed],
+            )
+            .unwrap();
+        }
+
+        let purged = db.purge_dead_domains(&tantivy, 30).unwrap();
+        assert_eq!(purged, 1);
+
+        // Dead > 30d site removed from SQLite and Tantivy
+        assert!(db.get_domain_raw(old_dead).unwrap().is_none());
+        let search_old = db
+            .search_pages(&tantivy, Some("OldDeadSite"), None, None, 10, 0, false)
+            .unwrap();
+        assert_eq!(search_old["total"].as_u64().unwrap(), 0);
+
+        // Dead < 30d and still-up domains preserved
+        assert!(db.get_domain_raw(recent_dead).unwrap().is_some());
+        assert!(db.get_domain_raw(old_alive).unwrap().is_some());
+        let search_recent = db
+            .search_pages(&tantivy, Some("RecentDeadSite"), None, None, 10, 0, false)
+            .unwrap();
+        assert_eq!(search_recent["total"].as_u64().unwrap(), 1);
+
+        // Suppression tombstone preserved
+        assert!(db.get_domain_raw(old_suppressed).unwrap().is_some());
     }
 }
