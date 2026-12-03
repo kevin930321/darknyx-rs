@@ -31,9 +31,6 @@ pub static PUBLIC_LABELS: Lazy<HashMap<&'static str, SafetyRatingBadge>> = Lazy:
     ])
 });
 
-pub static SUPPRESSED_RATINGS: Lazy<HashSet<&'static str>> =
-    Lazy::new(HashSet::new);
-
 pub static VALID_CATEGORIES: Lazy<HashSet<&'static str>> = Lazy::new(|| {
     HashSet::from([
         "marketplace",

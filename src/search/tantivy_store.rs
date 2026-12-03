@@ -40,6 +40,7 @@ pub struct TantivyStore {
     f_title: Field,
     f_body: Field,
     f_category: Field,
+    f_language: Field,
     f_dup_group: Field,
     f_keywords: Field,
 }
@@ -83,7 +84,7 @@ impl TantivyStore {
 
     pub fn open_or_create(dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
-        let (schema, f_page_id, f_url, f_domain, f_title, f_body, f_category, _f_language, f_dup_group, f_keywords) =
+        let (schema, f_page_id, f_url, f_domain, f_title, f_body, f_category, f_language, f_dup_group, f_keywords) =
             Self::build_schema();
         let mmap_dir = MmapDirectory::open(dir)?;
         let index = Index::open_or_create(mmap_dir, schema)?;
@@ -95,13 +96,15 @@ impl TantivyStore {
             f_title,
             f_body,
             f_category,
+            f_language,
             f_dup_group,
             f_keywords,
         )
     }
 
+    #[cfg(test)]
     pub fn open_in_ram() -> Result<Self> {
-        let (schema, f_page_id, f_url, f_domain, f_title, f_body, f_category, _f_language, f_dup_group, f_keywords) =
+        let (schema, f_page_id, f_url, f_domain, f_title, f_body, f_category, f_language, f_dup_group, f_keywords) =
             Self::build_schema();
         let index = Index::create_in_ram(schema);
         Self::from_index(
@@ -112,6 +115,7 @@ impl TantivyStore {
             f_title,
             f_body,
             f_category,
+            f_language,
             f_dup_group,
             f_keywords,
         )
@@ -126,6 +130,7 @@ impl TantivyStore {
         f_title: Field,
         f_body: Field,
         f_category: Field,
+        f_language: Field,
         f_dup_group: Field,
         f_keywords: Field,
     ) -> Result<Self> {
@@ -144,6 +149,7 @@ impl TantivyStore {
             f_title,
             f_body,
             f_category,
+            f_language,
             f_dup_group,
             f_keywords,
         })
@@ -169,6 +175,7 @@ impl TantivyStore {
                 self.f_title => d.title.as_str(),
                 self.f_body => d.body_text.as_str(),
                 self.f_category => d.content_category.as_str(),
+                self.f_language => d.language.as_str(),
                 self.f_dup_group => dup,
                 self.f_keywords => d.keywords.as_str(),
             ))?;

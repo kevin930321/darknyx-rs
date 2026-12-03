@@ -5,16 +5,12 @@ use std::time::Duration;
 #[derive(Clone)]
 pub struct TorClient {
     client: Option<Client>,
-    proxy_url: Option<String>,
 }
 
 impl TorClient {
     pub fn new(tor_proxy: Option<&str>, timeout_secs: u64) -> Result<Self> {
         let Some(proxy_str) = tor_proxy.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(Self {
-                client: None,
-                proxy_url: None,
-            });
+            return Ok(Self { client: None });
         };
 
         let proxy = reqwest::Proxy::all(proxy_str)
@@ -29,16 +25,11 @@ impl TorClient {
 
         Ok(Self {
             client: Some(client),
-            proxy_url: Some(proxy_str.to_string()),
         })
     }
 
     pub fn is_configured(&self) -> bool {
         self.client.is_some()
-    }
-
-    pub fn proxy_display(&self) -> Option<&str> {
-        self.proxy_url.as_deref()
     }
 
     pub async fn fetch_html(&self, url: &str) -> Result<String> {

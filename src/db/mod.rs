@@ -148,8 +148,6 @@ pub struct WatchlistRow {
     pub id: i64,
     pub keyword: String,
     pub webhook_url: String,
-    pub unsubscribe_token: String,
-    pub created_at: String,
 }
 
 #[derive(Debug, Clone)]
@@ -260,6 +258,7 @@ impl Db {
         Self::init_conn(conn)
     }
 
+    #[cfg(test)]
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         Self::init_conn(conn)
@@ -280,13 +279,6 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM domains", [], |r| r.get(0))?;
         Ok(count == 0)
-    }
-
-    pub fn all_hosts(&self) -> Result<HashSet<String>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT host FROM domains")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        Ok(rows.collect::<rusqlite::Result<HashSet<_>>>()?)
     }
 
     pub fn rebuild_tantivy_from_db(&self, tantivy: &TantivyStore) -> Result<usize> {
@@ -1431,16 +1423,12 @@ impl Db {
 
     pub fn list_watchlists(&self) -> Result<Vec<WatchlistRow>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, keyword, webhook_url, unsubscribe_token, created_at FROM watchlists",
-        )?;
+        let mut stmt = conn.prepare("SELECT id, keyword, webhook_url FROM watchlists")?;
         let rows = stmt.query_map([], |r| {
             Ok(WatchlistRow {
                 id: r.get(0)?,
                 keyword: r.get(1)?,
                 webhook_url: r.get(2)?,
-                unsubscribe_token: r.get(3)?,
-                created_at: r.get(4)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
