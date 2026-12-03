@@ -64,6 +64,8 @@ CREATE TABLE IF NOT EXISTS ransomware_victims (
     description TEXT NOT NULL DEFAULT '',
     link TEXT NOT NULL DEFAULT '',
     magnet TEXT,
+    has_screenshot INTEGER NOT NULL DEFAULT 0,
+    detail_fetched_at TEXT,
     UNIQUE(group_name, victim_name)
 );
 

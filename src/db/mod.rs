@@ -95,6 +95,7 @@ pub struct RansomwareVictim {
     pub description: String,
     pub link: String,
     pub magnet: Option<String>,
+    pub has_screenshot: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -580,9 +581,26 @@ impl Db {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.execute_batch(SCHEMA_SQL)?;
+        Self::ensure_column(&conn, "ransomware_victims", "has_screenshot", "INTEGER NOT NULL DEFAULT 0")?;
+        Self::ensure_column(&conn, "ransomware_victims", "detail_fetched_at", "TEXT")?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) -> Result<()> {
+        let exists = {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let found = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .any(|name| name.eq_ignore_ascii_case(column));
+            found
+        };
+        if !exists {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {col_def};"))?;
+        }
+        Ok(())
     }
 
     pub fn is_empty(&self) -> Result<bool> {
@@ -1378,7 +1396,7 @@ impl Db {
                 |r| r.get(0),
             )?;
             let mut stmt = conn.prepare(
-                "SELECT id, group_name, victim_name, discovered_at, description, link, magnet
+                "SELECT id, group_name, victim_name, discovered_at, description, link, magnet, has_screenshot
                  FROM ransomware_victims
                  WHERE group_name = ?1
                  ORDER BY discovered_at DESC
@@ -1394,6 +1412,7 @@ impl Db {
                         description: redact(&r.get::<_, String>(4)?),
                         link: r.get(5)?,
                         magnet: r.get(6)?,
+                        has_screenshot: r.get::<_, i64>(7)? != 0,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1402,7 +1421,7 @@ impl Db {
             let total: i64 =
                 conn.query_row("SELECT COUNT(*) FROM ransomware_victims", [], |r| r.get(0))?;
             let mut stmt = conn.prepare(
-                "SELECT id, group_name, victim_name, discovered_at, description, link, magnet
+                "SELECT id, group_name, victim_name, discovered_at, description, link, magnet, has_screenshot
                  FROM ransomware_victims
                  ORDER BY discovered_at DESC
                  LIMIT ?1 OFFSET ?2",
@@ -1417,6 +1436,7 @@ impl Db {
                         description: redact(&r.get::<_, String>(4)?),
                         link: r.get(5)?,
                         magnet: r.get(6)?,
+                        has_screenshot: r.get::<_, i64>(7)? != 0,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1455,11 +1475,60 @@ impl Db {
                     description: description.clone(),
                     link: link.clone(),
                     magnet: magnet.clone(),
+                    has_screenshot: false,
                 });
             }
         }
         tx.commit()?;
         Ok(inserted)
+    }
+
+    pub fn get_victims_needing_detail(&self, limit: usize) -> Result<Vec<(i64, String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, group_name, victim_name
+             FROM ransomware_victims
+             WHERE detail_fetched_at IS NULL
+             ORDER BY discovered_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn update_ransomware_victim_detail(
+        &self,
+        victim_id: i64,
+        description: Option<&str>,
+        link: Option<&str>,
+        magnet: Option<&str>,
+        has_screenshot: bool,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_iso();
+        let desc_clean = description.map(str::trim).filter(|s| !s.is_empty());
+        let link_clean = link.map(str::trim).filter(|s| !s.is_empty());
+        let magnet_clean = magnet.map(str::trim).filter(|s| !s.is_empty());
+        conn.execute(
+            "UPDATE ransomware_victims
+             SET description = COALESCE(?1, description),
+                 link = COALESCE(?2, link),
+                 magnet = COALESCE(?3, magnet),
+                 has_screenshot = CASE WHEN ?4 = 1 THEN 1 ELSE has_screenshot END,
+                 detail_fetched_at = ?5
+             WHERE id = ?6",
+            params![
+                desc_clean,
+                link_clean,
+                magnet_clean,
+                if has_screenshot { 1i64 } else { 0i64 },
+                now,
+                victim_id
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn get_telegram_channels(&self) -> Result<Value> {
@@ -2652,5 +2721,47 @@ mod tests {
             .search_pages(&tantivy, Some("Shadow Bazaar"), None, None, 20, 0, true, true)
             .unwrap();
         assert_eq!(sem["total"].as_u64().unwrap(), 1);
+    }
+
+    #[test]
+    fn test_ransomware_victim_detail_and_screenshot_flag() {
+        let db = Db::open_in_memory().unwrap();
+        let inserted = db
+            .upsert_ransomware_victims(&[(
+                "lockbit3".to_string(),
+                "Example Corp".to_string(),
+                "2026-12-01T00:00:00Z".to_string(),
+                String::new(),
+                "https://www.ransomlook.io/group/lockbit3".to_string(),
+                None,
+            )])
+            .unwrap();
+        assert_eq!(inserted.len(), 1);
+        assert!(!inserted[0].has_screenshot);
+
+        let pending = db.get_victims_needing_detail(10).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0, inserted[0].id);
+
+        db.update_ransomware_victim_detail(
+            inserted[0].id,
+            Some("Updated description"),
+            None,
+            Some("magnet:?xt=urn:btih:123456"),
+            true,
+        )
+        .unwrap();
+
+        let after_pending = db.get_victims_needing_detail(10).unwrap();
+        assert!(after_pending.is_empty());
+
+        let feed = db.get_ransomware_victims(Some("lockbit3"), 10, 0).unwrap();
+        let v = &feed["victims"].as_array().unwrap()[0];
+        assert_eq!(v["has_screenshot"].as_bool().unwrap(), true);
+        assert_eq!(v["description"].as_str().unwrap(), "Updated description");
+        assert_eq!(
+            v["magnet"].as_str().unwrap(),
+            "magnet:?xt=urn:btih:123456"
+        );
     }
 }

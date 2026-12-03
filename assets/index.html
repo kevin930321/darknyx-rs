@@ -175,10 +175,21 @@
   .group-info-row{ display:flex; align-items:center; gap:0.6rem; flex-wrap:wrap; padding:0.4rem 0; font-size:0.86rem; border-bottom:1px solid var(--line); }
   .group-info-row:last-child{ border-bottom:none; }
   .group-info-fqdn{ word-break:break-all; color:var(--ink-soft); font-size:0.78rem; min-width:0; flex:1; }
+  .mirror-preview-btn{
+    font-family:"IBM Plex Mono",monospace; font-size:0.7rem; padding:0.22rem 0.6rem; border-radius:6px;
+    border:1px solid var(--line-strong); background:var(--paper); color:var(--ink-soft); cursor:pointer; white-space:nowrap;
+  }
+  .mirror-preview-btn:hover{ border-color:var(--accent); color:var(--accent); }
+  .mirror-preview-img{ width:220px; height:140px; object-fit:cover; border-radius:8px; border:1px solid var(--line); margin:0.5rem 0; display:block; }
 
   .victim-card{
     display:flex; gap:1.2rem; align-items:flex-start; padding:1.1rem 1.3rem; margin-bottom:0.8rem;
     border:1px solid var(--line); background:var(--paper-raised); border-radius:10px; box-shadow:var(--shadow);
+  }
+  .victim-thumb{ width:200px; height:128px; object-fit:cover; border-radius:8px; border:1px solid var(--line); flex-shrink:0; background:var(--paper); }
+  .victim-thumb-placeholder{
+    width:200px; height:128px; border-radius:8px; border:1px dashed var(--line-strong); flex-shrink:0;
+    display:flex; align-items:center; justify-content:center; color:var(--ink-faint); font-size:0.72rem; text-align:center; padding:0.5rem;
   }
   .victim-body{ min-width:0; flex:1; }
   .victim-head{ display:flex; align-items:baseline; gap:0.7rem; flex-wrap:wrap; }
@@ -208,6 +219,8 @@
   .tg-note{ font-size:0.8rem; color:var(--ink-faint); max-width:72ch; margin-top:1.6rem; line-height:1.55; }
   .tg-note a{ color:var(--accent-2); }
   .victim-magnet{ font-family:"IBM Plex Mono",monospace; font-size:0.72rem; color:var(--ink-faint); }
+  @media (max-width:760px){ .victim-thumb, .victim-thumb-placeholder{ width:120px; height:80px; } }
+  @media (max-width:520px){ .victim-thumb, .victim-thumb-placeholder{ display:none; } }
 
   .trend-table{ width:100%; border-collapse:collapse; font-size:0.88rem; }
   .trend-table th{ text-align:left; font-family:"IBM Plex Mono",monospace; font-size:0.68rem; text-transform:uppercase;
@@ -1199,7 +1212,7 @@
         return;
       }
       var mirrors = data.mirrors.slice(0, 6);
-      var rows = mirrors.map(function(m){
+      var rows = mirrors.map(function(m, idx){
         var badges = '<span class="badge ' + (m.available ? 'good' : 'neutral') + '">' + (m.available ? "Up" : "Down") + '</span>';
         if (m.has_chat) badges += '<span class="badge category">Chat</span>';
         if (m.has_admin_panel) badges += '<span class="badge category">Admin panel</span>';
@@ -1209,15 +1222,28 @@
         // UTC rather than silently treating the space-separated form as
         // local time, which would skew "time ago" by the visitor's offset.
         var seen = timeAgo(m.last_scraped_at ? m.last_scraped_at.replace(" ", "T") + "Z" : null);
+        var previewBtn = m.has_preview
+          ? '<button type="button" class="mirror-preview-btn" data-mirror-idx="' + idx + '">Show preview</button>'
+          : "";
         return '<div class="group-info-row"><span class="mono group-info-fqdn">' + escapeHtml(m.fqdn) + '</span>' + badges +
-          (seen ? '<span class="last-seen">last scraped ' + seen + '</span>' : '') +
-          '</div>';
+          (seen ? '<span class="last-seen">last scraped ' + seen + '</span>' : '') + previewBtn +
+          '<img class="mirror-preview-img" data-mirror-img="' + idx + '" style="display:none" alt="" onerror="this.remove()"></div>';
       }).join("");
       var card = document.createElement("div");
       card.className = "group-info-card";
       card.innerHTML =
         '<div class="group-info-head">Known mirrors for ' + escapeHtml(group) +
         ' <span class="group-info-source">via RansomLook</span></div>' + rows;
+      card.querySelectorAll("[data-mirror-idx]").forEach(function(btn){
+        btn.addEventListener("click", function(){
+          var idx = btn.getAttribute("data-mirror-idx");
+          var img = card.querySelector('[data-mirror-img="' + idx + '"]');
+          var fqdn = mirrors[Number(idx)].fqdn;
+          img.src = API + "/ransomware/mirror-preview/" + encodeURIComponent(fqdn);
+          img.style.display = "";
+          btn.remove();
+        });
+      });
       groupInfoEl.innerHTML = "";
       groupInfoEl.appendChild(card);
     }).catch(function(){
@@ -1245,6 +1271,10 @@
         row.className = "victim-card";
         var when = victimTimeAgo(v.discovered_at);
 
+        var thumbHtml = v.has_screenshot
+          ? '<img class="victim-thumb" src="/ransomware-screens/' + v.id + '.png" alt="" loading="lazy" onerror="this.remove()">'
+          : '<div class="victim-thumb-placeholder">No screenshot captured</div>';
+
         var descHtml = v.description
           ? '<p class="victim-desc">' + escapeHtml(v.description.slice(0, 220)) + (v.description.length > 220 ? "…" : "") + '</p>'
           : "";
@@ -1254,6 +1284,7 @@
         if (v.magnet) linksHtml += '<span class="victim-magnet" title="A torrent magnet link to the leaked data was published">⛁ magnet available</span>';
 
         row.innerHTML =
+          thumbHtml +
           '<div class="victim-body">' +
           '<div class="victim-head">' +
           '<span class="group">' + escapeHtml(v.group_name) + '</span>' +

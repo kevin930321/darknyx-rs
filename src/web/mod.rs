@@ -3,7 +3,9 @@ pub mod rate_limit;
 use crate::config::Config;
 use crate::crawler::spider::{crawl_domains_list, import_seeds_text};
 use crate::db::Db;
-use crate::intel::ransomlook::get_ransomware_group_info;
+use crate::intel::ransomlook::{
+    get_ransomware_group_info, mirror_preview_path, victim_screen_path,
+};
 use crate::safety::classifier::{classify_scam_text, extract_urls};
 use crate::search::tantivy_store::TantivyStore;
 use crate::tools::exif::scrub_image_metadata;
@@ -84,6 +86,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/domains/:host", get(domain_summary))
         .route("/ransomware/victims", get(ransomware_victims))
         .route("/ransomware/group-info", get(ransomware_group_info))
+        .route("/ransomware/mirror-preview/:fqdn", get(ransomware_mirror_preview))
         .route("/marketplace/trends", get(marketplace_trends))
         .route("/tools/check-breach", post(tool_check_breach))
         .route("/tools/scrub-image", post(tool_scrub_image))
@@ -104,6 +107,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(serve_index))
         .route("/robots.txt", get(serve_robots))
+        .route("/ransomware-screens/:file", get(ransomware_victim_screen))
         .nest("/api", api)
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -352,13 +356,58 @@ struct GroupInfoParams {
     group: Option<String>,
 }
 
-async fn ransomware_group_info(Query(params): Query<GroupInfoParams>) -> Response {
+async fn ransomware_group_info(
+    State(state): State<AppState>,
+    Query(params): Query<GroupInfoParams>,
+) -> Response {
     let group = params.group.unwrap_or_default().trim().to_string();
     if group.is_empty() || group.len() > 100 {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "provide group name" }))).into_response();
     }
-    let mirrors = get_ransomware_group_info(&group).await;
+    let mirrors = get_ransomware_group_info(&group, &state.config.data_dir).await;
     Json(json!({ "group": group, "mirrors": mirrors })).into_response()
+}
+
+async fn ransomware_mirror_preview(
+    State(state): State<AppState>,
+    Path(fqdn): Path<String>,
+) -> Response {
+    let clean = fqdn.trim();
+    if clean.is_empty() || clean.len() > 255 {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let path = mirror_preview_path(&state.config.data_dir, clean);
+    let Ok(bytes) = tokio::fs::read(&path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (StatusCode::OK, headers, bytes).into_response()
+}
+
+async fn ransomware_victim_screen(
+    State(state): State<AppState>,
+    Path(file): Path<String>,
+) -> Response {
+    let raw_id = file.strip_suffix(".png").unwrap_or(&file);
+    let Ok(victim_id) = raw_id.parse::<i64>() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if victim_id <= 0 {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let path = victim_screen_path(&state.config.data_dir, victim_id);
+    let Ok(bytes) = tokio::fs::read(&path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=3600"),
+    );
+    (StatusCode::OK, headers, bytes).into_response()
 }
 
 #[derive(Deserialize)]

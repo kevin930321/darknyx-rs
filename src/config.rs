@@ -5,6 +5,7 @@ use std::path::PathBuf;
 pub struct Config {
     pub host: String,
     pub port: u16,
+    pub data_dir: PathBuf,
     pub db_path: PathBuf,
     pub index_dir: PathBuf,
     pub admin_token: String,
@@ -117,6 +118,7 @@ impl Config {
         Self {
             host,
             port,
+            data_dir,
             db_path,
             index_dir,
             admin_token,

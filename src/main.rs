@@ -86,10 +86,12 @@ async fn main() -> Result<()> {
             info!("Crawled and indexed {count} pages.");
         }
         Commands::SyncIntel => {
-            let victims = sync_ransomlook_recent(&db).await.unwrap_or_else(|e| {
-                warn!("RansomLook sync error: {e}");
-                0
-            });
+            let victims = sync_ransomlook_recent(&db, &config.data_dir)
+                .await
+                .unwrap_or_else(|e| {
+                    warn!("RansomLook sync error: {e}");
+                    0
+                });
             let tg = sync_telegram_channels(&db, &config.telegram_channels)
                 .await
                 .unwrap_or_else(|e| {
@@ -143,6 +145,7 @@ async fn main() -> Result<()> {
 fn spawn_scheduler(config: Config, db: Db, tantivy: Arc<TantivyStore>) {
     if config.intel_interval_minutes > 0 {
         let db_intel = db.clone();
+        let data_dir_intel = config.data_dir.clone();
         let channels = config.telegram_channels.clone();
         let interval_mins = config.intel_interval_minutes;
         tokio::spawn(async move {
@@ -151,7 +154,7 @@ fn spawn_scheduler(config: Config, db: Db, tantivy: Arc<TantivyStore>) {
             ticker.tick().await;
             tokio::time::sleep(Duration::from_secs(15)).await;
             loop {
-                match sync_ransomlook_recent(&db_intel).await {
+                match sync_ransomlook_recent(&db_intel, &data_dir_intel).await {
                     Ok(n) if n > 0 => info!("Scheduler: synced {n} new RansomLook victims"),
                     Err(e) => warn!("Scheduler RansomLook sync skipped/failed: {e}"),
                     _ => {}
