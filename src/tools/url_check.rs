@@ -7,8 +7,10 @@ use serde::Serialize;
 use std::time::Duration;
 use url::Url;
 
-static SCRIPT_STYLE_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?is)<(script|style)[^>]*>[\s\S]*?</\1>").unwrap());
+static SCRIPT_STYLE_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?is)<script\b[^>]*>[\s\S]*?</script\s*>|<style\b[^>]*>[\s\S]*?</style\s*>")
+        .unwrap()
+});
 static TAG_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"<[^>]+>").unwrap());
 static WS_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s+").unwrap());
 
@@ -157,5 +159,16 @@ pub async fn check_url_safety(
             reachable: false,
             error: err.to_string(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_html_removes_script_and_style_blocks() {
+        let html = "<div>Hello<script>bad()</script><style>p{}</style> World</div>";
+        assert_eq!(strip_html(html), "Hello World");
     }
 }

@@ -12,8 +12,10 @@ static TITLE_SEL: Lazy<Selector> = Lazy::new(|| Selector::parse("title").unwrap(
 static HTML_SEL: Lazy<Selector> = Lazy::new(|| Selector::parse("html").unwrap());
 static BODY_SEL: Lazy<Selector> = Lazy::new(|| Selector::parse("body").unwrap());
 static LINK_SEL: Lazy<Selector> = Lazy::new(|| Selector::parse("a[href]").unwrap());
-static SCRIPT_STYLE_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?is)<(script|style|noscript)[^>]*>[\s\S]*?</\1>").unwrap());
+static SCRIPT_STYLE_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?is)<script\b[^>]*>[\s\S]*?</script\s*>|<style\b[^>]*>[\s\S]*?</style\s*>|<noscript\b[^>]*>[\s\S]*?</noscript\s*>")
+        .unwrap()
+});
 static WS_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s+").unwrap());
 
 // Entity extractors (37 dark-web OSINT entity types)
@@ -273,5 +275,18 @@ pub fn extract_page(page_url: &str, raw_html: &str) -> ExtractedPage {
         email_hashes,
         prices,
         outbound_links,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_page_strips_scripts_styles_and_noscript() {
+        let html = r#"<html><head><title>Test Onion</title><script>alert(1)</script><style>body{color:red}</style></head><body><noscript>Enable JS</noscript><p>Hello darknet</p></body></html>"#;
+        let parsed = extract_page("http://example56chars.onion/", html);
+        assert_eq!(parsed.title, "Test Onion");
+        assert_eq!(parsed.body_text, "Hello darknet");
     }
 }
