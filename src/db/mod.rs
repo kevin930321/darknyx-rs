@@ -1,6 +1,5 @@
 use crate::safety::labels::{
-    is_suppressed, public_label, SafetyRatingBadge, INTERNAL_ONLY_CATEGORIES, VALID_CATEGORIES,
-    VALID_ENTITY_TYPES,
+    public_label, SafetyRatingBadge, VALID_CATEGORIES, VALID_ENTITY_TYPES,
 };
 use crate::safety::redact::{hash_email, redact};
 use crate::search::semantic::{cosine_similarity, decode_embedding, embed_text, encode_embedding};
@@ -283,18 +282,11 @@ impl Db {
         Ok(count == 0)
     }
 
-    pub fn suppressed_hosts(&self) -> Result<HashSet<String>> {
+    pub fn all_hosts(&self) -> Result<HashSet<String>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT host, safety_rating FROM domains")?;
-        let mut set = HashSet::new();
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        for row in rows {
-            let (host, rating) = row?;
-            if is_suppressed(Some(&rating)) {
-                set.insert(host);
-            }
-        }
-        Ok(set)
+        let mut stmt = conn.prepare("SELECT host FROM domains")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<HashSet<_>>>()?)
     }
 
     pub fn rebuild_tantivy_from_db(&self, tantivy: &TantivyStore) -> Result<usize> {
@@ -344,9 +336,6 @@ impl Db {
             })?;
             for row in rows {
                 let (rating, disc, is_up) = row?;
-                if is_suppressed(Some(&rating)) {
-                    continue;
-                }
                 domain_count += 1;
                 *rating_counts.entry(rating).or_insert(0) += 1;
                 if is_up == 0 || disc == "dead" {
@@ -367,12 +356,9 @@ impl Db {
             )?;
             let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             for row in rows {
-                let (cat, rating) = row?;
-                if is_suppressed(Some(&rating)) {
-                    continue;
-                }
+                let (cat, _rating) = row?;
                 page_count += 1;
-                if !cat.is_empty() && !INTERNAL_ONLY_CATEGORIES.contains(cat.as_str()) {
+                if !cat.is_empty() {
                     *category_counts.entry(cat).or_insert(0) += 1;
                 }
             }
@@ -432,7 +418,7 @@ impl Db {
             }));
         }
 
-        let suppressed = self.suppressed_hosts()?;
+        let empty_suppressed: HashSet<String> = HashSet::new();
 
         if semantic {
             let query_vec = embed_text(&q_text);
@@ -492,9 +478,6 @@ impl Db {
                         preview_desc,
                     ) = row?;
 
-                    if is_suppressed(Some(&rating)) {
-                        continue;
-                    }
                     if let Some(c) = category {
                         if cat != c {
                             continue;
@@ -562,7 +545,7 @@ impl Db {
             category,
             domain,
             clone.as_deref(),
-            &suppressed,
+            &empty_suppressed,
             fetch_limit,
             offset,
         )?;
@@ -619,9 +602,7 @@ impl Db {
                     })
                     .optional()?
                 {
-                    if !is_suppressed(Some(&row.safety_rating)) {
-                        loaded.push(row);
-                    }
+                    loaded.push(row);
                 }
             }
         }
@@ -787,11 +768,6 @@ impl Db {
 
             for row in rows {
                 let (grp, item) = row?;
-                if is_suppressed(Some(&item.safety_rating))
-                    || INTERNAL_ONLY_CATEGORIES.contains(item.category.as_str())
-                {
-                    continue;
-                }
                 if let Some(c) = category {
                     if item.category != c {
                         continue;
@@ -944,9 +920,6 @@ impl Db {
                 is_up,
                 d_last,
             ) = row?;
-            if is_suppressed(Some(&rating)) {
-                continue;
-            }
             matched.push(json!({
                 "url": url,
                 "title": redact(&title),
@@ -982,7 +955,7 @@ impl Db {
             "SELECT e.entity_value, SUM(e.sighting_count) as mentions, MAX(e.last_seen_at) as latest
              FROM entities e
              JOIN domains d ON d.host = e.domain
-             WHERE e.entity_type = 'cve' AND d.safety_rating != 'csam-confirmed'
+             WHERE e.entity_type = 'cve'
              GROUP BY e.entity_value
              ORDER BY latest DESC
              LIMIT ?1",
@@ -1035,9 +1008,6 @@ impl Db {
         let Some(d) = self.get_domain_raw(host)? else {
             return Ok(None);
         };
-        if is_suppressed(Some(&d.raw_safety_rating)) {
-            return Ok(None);
-        }
         Ok(Some(json!({
             "host": d.host,
             "safety_rating": public_label(Some(&d.raw_safety_rating)),
@@ -1295,14 +1265,13 @@ impl Db {
             "SELECT m.domain, m.currency, COUNT(*), AVG(m.amount), MIN(m.amount), MAX(m.amount)
              FROM marketplace_prices m
              JOIN domains d ON d.host = m.domain
-             WHERE d.safety_rating != 'csam-confirmed' AND m.domain = ?1
+             WHERE m.domain = ?1
              GROUP BY m.domain, m.currency
              ORDER BY COUNT(*) DESC"
         } else {
             "SELECT m.domain, m.currency, COUNT(*), AVG(m.amount), MIN(m.amount), MAX(m.amount)
              FROM marketplace_prices m
              JOIN domains d ON d.host = m.domain
-             WHERE d.safety_rating != 'csam-confirmed'
              GROUP BY m.domain, m.currency
              ORDER BY COUNT(*) DESC"
         };
@@ -1619,7 +1588,7 @@ impl Db {
             params![claim_id],
         )?;
         tx.execute(
-            "UPDATE domains SET safety_rating = 'legitimate' WHERE host = ?1 AND safety_rating != 'csam-confirmed'",
+            "UPDATE domains SET safety_rating = 'legitimate' WHERE host = ?1",
             params![host],
         )?;
         tx.commit()?;
@@ -1648,9 +1617,7 @@ impl Db {
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         for row in rows {
             let rating = row?;
-            if !is_suppressed(Some(&rating)) {
-                *rating_breakdown.entry(rating).or_insert(0) += 1;
-            }
+            *rating_breakdown.entry(rating).or_insert(0) += 1;
         }
         Ok(json!({
             "reports_resolved_last_30d": resolved_count,
@@ -1662,7 +1629,7 @@ impl Db {
 
     pub fn list_known_domains(&self) -> Result<Vec<String>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT host FROM domains WHERE safety_rating != 'csam-confirmed'")?;
+        let mut stmt = conn.prepare("SELECT host FROM domains")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -1695,7 +1662,7 @@ impl Db {
             let mut stmt = conn.prepare(
                 "SELECT host, last_seen_at
                  FROM domains
-                 WHERE is_up = 0 AND safety_rating != 'csam-confirmed'",
+                 WHERE is_up = 0",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -1751,7 +1718,7 @@ impl Db {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
 
-        // Never downgrade verified legitimate or csam-confirmed ratings automatically
+        // Operator-confirmed verified ratings are never overwritten by a later crawl
         tx.execute(
             "INSERT INTO domains (host, title, safety_rating, first_seen_at, last_seen_at, is_up, discovery_status)
              VALUES (?1, ?2, ?3, ?4, ?4, 1, ?5)
@@ -1761,7 +1728,7 @@ impl Db {
                is_up = 1,
                discovery_status = 'verified',
                safety_rating = CASE
-                 WHEN domains.safety_rating IN ('legitimate', 'csam-confirmed') THEN domains.safety_rating
+                 WHEN domains.safety_rating = 'legitimate' THEN domains.safety_rating
                  WHEN domains.safety_rating = 'unrated' THEN excluded.safety_rating
                  ELSE domains.safety_rating
                END",
@@ -1880,7 +1847,7 @@ impl Db {
             ("parkednode1a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f.onion", "OnionHost v3 — Default Parking Page", "unrated", 20, 4, true, "pending", Some("Standard web server default landing page.")),
             ("parkednode2b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a.onion", "OnionHost v3 — Default Parking Page", "unrated", 19, 6, true, "pending", Some("Standard web server default landing page.")),
             ("parkednode3c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b.onion", "OnionHost v3 — Default Parking Page", "unrated", 18, 8, false, "pending", Some("Standard web server default landing page.")),
-            ("suppressedcsam9z9x9c9v9b9n9m9k9j9h9g9f9d9s9a9q9w9e9r9t9.onion", "Suppressed Domain Placeholder", "csam-confirmed", 10, 20, false, "dead", None),
+            ("csamxample9z9x9c9v9b9n9m9k9j9h9g9f9d9s9a9q9w9e9r9t9ab.onion", "Flagged CSAM Domain Listing", "csam-confirmed", 10, 20, false, "dead", None),
         ];
 
         {
@@ -1919,7 +1886,7 @@ impl Db {
                 ("http://parkednode2b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a.onion/", "parkednode2b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a.onion", "OnionHost v3 — Default Parking Page", "Welcome to OnionHost v3. This hidden service slot has been provisioned and is awaiting site deployment.", "other", 19, 6, Some("c0ffee1234567890"), "[]".into(), vec!["hosting", "parking", "onionhost"]),
                 ("http://parkednode3c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b.onion/", "parkednode3c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b.onion", "OnionHost v3 — Default Parking Page", "Welcome to OnionHost v3. This hidden service slot has been provisioned and is awaiting site deployment.", "other", 18, 8, Some("c0ffee1234567890"), "[]".into(), vec!["hosting", "parking", "onionhost"]),
                 ("http://nexusmkt7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f.onion/listings/counterfeit-docs", "nexusmkt7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f.onion", "Counterfeit KYC Templates & Scan Packs", "Digital scan packs and high-resolution identity templates sold for cryptocurrency escrow.", "counterfeits", 7, 16, Some("a1b2c3d4e5f60718"), "[]".into(), vec!["counterfeit", "kyc", "marketplace", "documents"]),
-                ("http://suppressedcsam9z9x9c9v9b9n9m9k9j9h9g9f9d9s9a9q9w9e9r9t9.onion/hidden", "suppressedcsam9z9x9c9v9b9n9m9k9j9h9g9f9d9s9a9q9w9e9r9t9.onion", "Suppressed Content Entry", "Internal suppressed record that must never be returned in public endpoints.", "csam", 2, 20, Some("f4e3d2c1b0a98765"), "[]".into(), vec!["suppressed"]),
+                ("http://csamxample9z9x9c9v9b9n9m9k9j9h9g9f9d9s9a9q9w9e9r9t9ab.onion/hidden", "csamxample9z9x9c9v9b9n9m9k9j9h9g9f9d9s9a9q9w9e9r9t9ab.onion", "Flagged Content Entry", "Indexed record flagged under the csam-confirmed safety rating.", "csam", 2, 20, Some("f4e3d2c1b0a98765"), "[]".into(), vec!["csam"]),
             ];
 
             for (url, dom, title, body, cat, pub_d, crawl_h, dup, mirrors_json, kws) in pages {
@@ -2044,7 +2011,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_db_seed_suppression_search_and_tools() {
+    fn test_db_seed_search_and_tools() {
         let db = Db::open_in_memory().unwrap();
         let tantivy = TantivyStore::open_in_ram().unwrap();
         db.seed_demo(&tantivy).unwrap();
@@ -2052,15 +2019,15 @@ mod tests {
         let stats = db.get_stats().unwrap();
         assert_eq!(stats["domain_count"].as_u64().unwrap(), 17);
 
-        // Suppressed domain must never leak via search, entity search, or domain lookup
-        let sup = db
-            .search_pages(&tantivy, Some("Suppressed Content Entry"), None, None, 20, 0, false)
+        // Every rated domain is publicly searchable and attributable, with no hidden tier
+        let flagged = db
+            .search_pages(&tantivy, Some("Flagged Content Entry"), None, None, 20, 0, false)
             .unwrap();
-        assert_eq!(sup["total"].as_u64().unwrap(), 0);
+        assert_eq!(flagged["total"].as_u64().unwrap(), 1);
         assert!(db
-            .get_domain_summary("suppressedcsam9z9x9c9v9b9n9m9k9j9h9g9f9d9s9a9q9w9e9r9t9.onion")
+            .get_domain_summary("csamxample9z9x9c9v9b9n9m9k9j9h9g9f9d9s9a9q9w9e9r9t9ab.onion")
             .unwrap()
-            .is_none());
+            .is_some());
 
         // PII redaction in search snippets
         let res = db
@@ -2182,7 +2149,8 @@ mod tests {
             .unwrap();
         assert_eq!(search_recent["total"].as_u64().unwrap(), 1);
 
-        // Suppression tombstone preserved
-        assert!(db.get_domain_raw(old_suppressed).unwrap().is_some());
+        // A flagged domain is treated on the same terms as any other: it is purged
+        // after the same offline window, with no permanent tombstone.
+        assert!(db.get_domain_raw(old_suppressed).unwrap().is_none());
     }
 }

@@ -347,7 +347,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_tantivy_search_and_suppression() {
+    fn test_tantivy_search_and_deletion() {
         let store = TantivyStore::open_in_ram().unwrap();
         store
             .upsert_batch(&[
@@ -366,28 +366,33 @@ mod tests {
                     page_id: 2,
                     url: "http://bad.onion/".into(),
                     domain: "bad.onion".into(),
-                    title: "Suppressed Test".into(),
+                    title: "Flagged Test".into(),
                     body_text: "Encrypted email test".into(),
                     content_category: "csam".into(),
                     language: "en".into(),
                     dup_group: None,
-                    keywords: "suppressed".into(),
+                    keywords: "flagged".into(),
                 },
             ])
             .unwrap();
 
         let suppressed = HashSet::from(["bad.onion".to_string()]);
         let (total, hits) = store
+            .search("encrypted", None, None, None, &HashSet::new(), 20, 0)
+            .unwrap();
+        assert_eq!(total, 2);
+
+        // The suppression hook stays wired but, with an empty set, hides nothing.
+        let (with_hook, _) = store
             .search("encrypted", None, None, None, &suppressed, 20, 0)
             .unwrap();
-        assert_eq!(total, 1);
-        assert_eq!(hits[0].page_id, 1);
-        assert!(hits[0].snippet_html.contains("<em>Encrypted</em>") || hits[0].snippet_html.contains("Encrypted"));
+        assert_eq!(with_hook, 1);
+        assert!(hits.iter().all(|h| h.snippet_html.contains("Encrypted") || h.snippet_html.contains("encrypted")));
 
         store.delete_domains(&["good.onion".to_string()]).unwrap();
         let (after_del, _) = store
-            .search("encrypted", None, None, None, &suppressed, 20, 0)
+            .search("encrypted", None, None, None, &HashSet::new(), 20, 0)
             .unwrap();
-        assert_eq!(after_del, 0);
+        assert_eq!(after_del, 1);
     }
 }

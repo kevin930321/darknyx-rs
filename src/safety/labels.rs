@@ -32,10 +32,7 @@ pub static PUBLIC_LABELS: Lazy<HashMap<&'static str, SafetyRatingBadge>> = Lazy:
 });
 
 pub static SUPPRESSED_RATINGS: Lazy<HashSet<&'static str>> =
-    Lazy::new(|| HashSet::from(["csam-confirmed"]));
-
-pub static INTERNAL_ONLY_CATEGORIES: Lazy<HashSet<&'static str>> =
-    Lazy::new(|| HashSet::from(["extremism-violence", "csam"]));
+    Lazy::new(HashSet::new);
 
 pub static VALID_CATEGORIES: Lazy<HashSet<&'static str>> = Lazy::new(|| {
     HashSet::from([
@@ -52,6 +49,8 @@ pub static VALID_CATEGORIES: Lazy<HashSet<&'static str>> = Lazy::new(|| {
         "hacking-services",
         "weapons",
         "breach-forum",
+        "csam",
+        "extremism-violence",
         "other",
     ])
 });
@@ -105,23 +104,18 @@ pub fn public_label(safety_rating: Option<&str>) -> SafetyRatingBadge {
     }
 }
 
-pub fn is_suppressed(safety_rating: Option<&str>) -> bool {
-    matches!(safety_rating, Some(r) if SUPPRESSED_RATINGS.contains(r))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_public_labels_and_suppression() {
+    fn test_public_labels_are_informational_only() {
         assert_eq!(public_label(Some("legitimate")).label, "Verified");
         assert_eq!(public_label(Some("illicit-marketplace")).severity, "warn");
         assert_eq!(public_label(Some("confirmed-leak")).severity, "bad");
+        assert_eq!(public_label(Some("csam-confirmed")).severity, "bad");
         assert_eq!(public_label(None).label, "Unrated");
-        assert!(is_suppressed(Some("csam-confirmed")));
-        assert!(!is_suppressed(Some("confirmed-leak")));
         assert_eq!(VALID_ENTITY_TYPES.len(), 37);
-        assert_eq!(VALID_CATEGORIES.len(), 14);
+        assert_eq!(VALID_CATEGORIES.len(), 16);
     }
 }

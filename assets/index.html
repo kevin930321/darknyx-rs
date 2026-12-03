@@ -306,15 +306,6 @@
   .result-snippet{ color:var(--ink-soft); font-size:0.94rem; }
   .result-snippet em{ background:var(--accent-soft); color:var(--ink); font-style:normal; border-radius:3px; padding:0 0.15em; }
 
-  .reveal-gate{
-    display:flex; align-items:center; gap:0.6rem; font-size:0.86rem; color:var(--warn);
-    background:var(--warn-soft); border-radius:8px; padding:0.55rem 0.8rem; margin-bottom:0.5rem;
-  }
-  .reveal-gate button{
-    font:inherit; font-weight:600; font-size:0.8rem; padding:0.3rem 0.7rem; border-radius:6px; border:1px solid currentColor;
-    background:transparent; color:inherit; cursor:pointer;
-  }
-
   .empty, .loading{ color:var(--ink-faint); font-size:0.94rem; padding:2rem 0; text-align:center; }
 
   footer{ border-top:1px solid var(--line); padding:1.8rem 0 2.6rem; color:var(--ink-faint); font-size:0.82rem; }
@@ -702,7 +693,7 @@
             <li>Use Tor Browser, keep it updated, and don't resize its window or install extensions — both make you easier to fingerprint. The Tor Browser checker under Tools gives a quick read on your current setup.</li>
             <li>Never download or run a file from a site you don't already trust. If you must inspect one, check the URL first with the tools here.</li>
             <li>Never enter a real password, email, or payment detail on a site reached from an unfamiliar link — check it first, the same way you would a suspicious email.</li>
-            <li>Treat "Dangerous" and "Suspicious" ratings as a real stop sign, not a suggestion — the reveal-gate on search results exists so you see the rating before the address, not after.</li>
+            <li>Treat "Dangerous" and "Suspicious" ratings as a real stop sign, not a suggestion — check the badge before you open a result.</li>
             <li>If something looks like a scam, it usually is — see the pattern gallery below for what the common ones actually look like.</li>
           </ul>
         </div>
@@ -757,7 +748,7 @@
         <span class="footer-by">A <a href="https://nexvisionlab.com/" target="_blank" rel="noopener noreferrer">NexVision Lab</a> project</span>
       </div>
       <p><strong style="color:var(--ink-soft)">No query logging.</strong> Searches aren't stored or tied to you.</p>
-      <p>Real personal data appearing in leak-dump results is masked by default. Safety ratings (Verified / Unrated / Suspicious / Dangerous) come from automatic content classification, not manual review — treat them as a signal, not a guarantee.</p>
+      <p>Real personal data appearing in leak-dump results is masked by default. Safety ratings (Verified / Unrated / Suspicious / Dangerous) come from automatic content classification and are informational only — they never hide or restrict a listing. Treat them as a signal, not a guarantee.</p>
       <p class="footer-meta">© <span id="footer-year">2026</span> NexVision Lab. DarkNyx is provided for research and personal-safety purposes — it is not a substitute for legal, security, or law-enforcement advice.</p>
     </footer>
   </div>
@@ -851,7 +842,6 @@
   function resultCard(r){
     var sev = (r.safety_rating && r.safety_rating.severity) || "neutral";
     var label = (r.safety_rating && r.safety_rating.label) || "Unrated";
-    var gated = sev === "warn" || sev === "bad";
     var title = escapeHtml(r.title) || "(untitled)";
     // escape everything first (page text is untrusted), then re-open just the
     // <em> highlight tags OpenSearch added around matched terms
@@ -877,9 +867,7 @@
     var mirrorsHtml = "";
     if (r.mirrors && r.mirrors.length){
       // Same real content mirrored on other .onion addresses - shown as
-      // a footnote on the canonical result rather than as separate
-      // cards, and gated together with the main address so a Dangerous
-      // result's mirrors aren't visible before "Show address" either.
+      // a footnote on the canonical result rather than as separate cards.
       mirrorsHtml = '<div class="result-mirrors">+ ' + r.mirrors.length +
         ' mirror' + (r.mirrors.length === 1 ? '' : 's') + ': ' +
         r.mirrors.map(function(m){
@@ -890,17 +878,7 @@
       mirrorsHtml += '<div class="result-preview-desc">' + escapeHtml(r.preview_description) + '</div>';
     }
 
-    var urlHtml;
-    if (gated){
-      urlHtml =
-        '<div class="reveal-gate">Rated ' + label + ' — address hidden by default.' +
-        '<button type="button" class="reveal-btn">Show address</button></div>' +
-        '<div class="result-url" style="display:none">' +
-          '<a href="' + escapeHtml(r.url) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(r.url) + '</a>' + seenHtml + mirrorsHtml +
-        '</div>';
-    } else {
-      urlHtml = '<div class="result-url"><a href="' + escapeHtml(r.url) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(r.url) + '</a>' + seenHtml + mirrorsHtml + '</div>';
-    }
+    var urlHtml = '<div class="result-url"><a href="' + escapeHtml(r.url) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(r.url) + '</a>' + seenHtml + mirrorsHtml + '</div>';
 
     card.innerHTML =
       '<div class="result-layout">' +
@@ -909,14 +887,6 @@
       urlHtml +
       '<div class="result-snippet">' + (snippet || '<span style="color:var(--ink-faint)">no excerpt available</span>') + '</div>' +
       '</div></div>';
-
-    var revealBtn = card.querySelector(".reveal-btn");
-    if (revealBtn){
-      revealBtn.addEventListener("click", function(){
-        card.querySelector(".reveal-gate").style.display = "none";
-        card.querySelector(".result-url").style.display = "block";
-      });
-    }
 
     return card;
   }

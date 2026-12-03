@@ -1,6 +1,6 @@
 use crate::db::Db;
 use crate::safety::classifier::classify_site_text;
-use crate::safety::labels::{is_suppressed, public_label, SafetyRatingBadge};
+use crate::safety::labels::{public_label, SafetyRatingBadge};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::Serialize;
@@ -83,11 +83,6 @@ pub async fn check_url_safety(
     };
 
     if let Ok(Some(known)) = db.get_domain_raw(&host) {
-        if is_suppressed(Some(&known.raw_safety_rating)) {
-            return UrlCheckResponse::Error {
-                error: "this URL cannot be checked".to_string(),
-            };
-        }
         return UrlCheckResponse::Indexed {
             host,
             source: "crawled_index",

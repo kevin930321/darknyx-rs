@@ -12,7 +12,7 @@
   - BM25 全文檢索、高亮度摘要 (`<em>`)、語意相似搜尋（純 Rust 384 維特徵雜湊向量 + 同義概念擴展）、跨網域鏡像自動摺疊 (`cosine >= 0.97`)。
   - Clone clusters 抽屜面板與 `clone:<code>` 查詢語法。
   - 37 種 OSINT 實體搜尋 + Email SHA-256 外洩查詢 + 近期 CVE 統計。
-  - 安全分級 (`Verified` / `Unrated` / `Suspicious` / `Dangerous`)、高風險網址遮罩 (`Show address`)、`csam-confirmed` 全面隱匿與 PII 自動遮罩 (`redact`)。
+  - 安全分級 (`Verified` / `Unrated` / `Suspicious` / `Dangerous`) 僅為資訊性標籤，不做任何自動隱匿或下架。`csam-confirmed` 不具特殊地位，與其他分級一樣照常索引、搜尋與顯示；PII 於搜尋摘要中自動遮罩 (`redact`)。
   - Ransomware Activity（含 RansomLook 群組鏡像即時查詢 1h 快取、Watchlist Regex Webhook 與追溯比對）、Telegram 公開頻道抓取（7 天視窗 + 30 天自動清除）、Marketplace Trends 價格彙整。
   - 全套 OSINT 工具：網址安全檢查、假網拍偵測、詐騙訊息／求職詐騙／釣魚信件分析（含最多 3 個連結實測）、QR Code 解碼與連結驗證（純 Rust `image` + `rqrr`）、圖片 EXIF/XMP/ICC 偵測與清除（`img-parts` + `image`）、Email 暴露檢查、Tor Browser 設定自我檢測、站點檢舉與 `.onion` 所有權驗證。
 
