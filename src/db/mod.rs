@@ -394,11 +394,6 @@ impl Db {
             return Ok(json!({ "error": e }));
         }
 
-        if q_text.trim().is_empty() && category.is_none() && domain.is_none() && clone.is_none() {
-            return Ok(json!({
-                "error": "provide a search term q, or at least a category/domain to browse"
-            }));
-        }
         if clone.is_some() && semantic {
             return Ok(json!({
                 "error": "clone: cannot be combined with similar-meaning search"
@@ -2016,6 +2011,12 @@ mod tests {
             .get_domain_summary("csamxample9z9x9c9v9b9n9m9k9j9h9g9f9d9s9a9q9w9e9r9t9ab.onion")
             .unwrap()
             .is_some());
+
+        let browse_all = db
+            .search_pages(&tantivy, None, None, None, 20, 0, false)
+            .unwrap();
+        assert!(browse_all["total"].as_u64().unwrap() >= 18);
+        assert!(browse_all["count"].as_u64().unwrap() > 0);
 
         // PII redaction in search snippets
         let res = db

@@ -465,6 +465,7 @@
           <div class="search-main">
             <div class="status-line" id="status-line"></div>
             <div id="results"></div>
+            <div class="tg-more"><button type="button" class="chip" id="search-more" style="display:none">Show more</button></div>
           </div>
         </div>
       </div>
@@ -789,7 +790,8 @@
   var footerYearEl = document.getElementById("footer-year");
   if (footerYearEl) footerYearEl.textContent = new Date().getFullYear();
   var CATEGORIES = ["marketplace","forum","leak-dump","fraud","carding","crypto-services","counterfeits","drugs","legitimate-mirror","ransomware","hacking-services","weapons","breach-forum","other"];
-  var state = { q: "", category: null };
+  var SEARCH_PAGE = 25;
+  var state = { q: "", category: null, offset: 0 };
   var categoryCounts = {};
 
   var form = document.getElementById("search-form");
@@ -799,6 +801,7 @@
   var statsEl = document.getElementById("stats-strip");
   var statusEl = document.getElementById("status-line");
   var resultsEl = document.getElementById("results");
+  var searchMoreEl = document.getElementById("search-more");
 
   function renderChips(){
     railEl.innerHTML = "";
@@ -955,31 +958,31 @@
     });
   }
 
-  function runSearch(){
+  function runSearch(append){
     var q = input.value.trim();
     var entityType = entityTypeEl ? entityTypeEl.value : "";
     var isSemantic = entityType === "semantic";
     state.q = q;
+    if (searchMoreEl) searchMoreEl.style.display = "none";
 
     if (entityType && !isSemantic){
       runEntitySearch(entityType, q);
       return;
     }
 
-    if (!q && !state.category){
-      resultsEl.innerHTML = '<div class="empty start-prompt">Type a search term above, or pick a category from the left to start browsing.</div>';
-      statusEl.textContent = "";
-      return;
-    }
     if (isSemantic && !q){
       resultsEl.innerHTML = "";
       statusEl.textContent = "Enter a term to find conceptually similar pages.";
       return;
     }
-    statusEl.textContent = isSemantic ? "Finding similar pages…" : (q ? "Searching…" : "Browsing…");
-    resultsEl.innerHTML = "";
 
-    var url = API + "/search?limit=25";
+    if (!append){
+      state.offset = 0;
+      resultsEl.innerHTML = "";
+    }
+    statusEl.textContent = isSemantic ? "Finding similar pages…" : (q ? "Searching…" : "Browsing…");
+
+    var url = API + "/search?limit=" + SEARCH_PAGE + "&offset=" + state.offset;
     if (q) url += "&q=" + encodeURIComponent(q);
     if (state.category) url += "&category=" + encodeURIComponent(state.category);
     if (isSemantic) url += "&semantic=true";
@@ -990,29 +993,38 @@
       var data = res.data;
       if (res.status === 429){
         statusEl.textContent = data.detail || "Daily search limit reached. Try again tomorrow.";
-        resultsEl.innerHTML = '<div class="empty">' + (data.detail || "You've hit the free-tier search limit for today.") + '</div>';
+        if (!append) resultsEl.innerHTML = '<div class="empty">' + (data.detail || "You've hit the free-tier search limit for today.") + '</div>';
         return;
       }
       if (data.error){
         statusEl.textContent = data.error;
         return;
       }
-      statusEl.textContent = data.total + " result" + (data.total === 1 ? "" : "s") + (q ? "" : " in this category");
-      if (data.results.length === 0){
+      var suffix = q ? "" : (state.category ? " in this category" : " indexed");
+      statusEl.textContent = data.total + " result" + (data.total === 1 ? "" : "s") + suffix;
+      if (!append && data.results.length === 0){
         resultsEl.innerHTML = '<div class="empty">No matches. Try a different term or clear the category filter.</div>';
         return;
       }
       data.results.forEach(function(r){
         resultsEl.appendChild(resultCard(r));
       });
+      state.offset += SEARCH_PAGE;
+      if (searchMoreEl && !isSemantic && state.offset < data.total){
+        searchMoreEl.style.display = "";
+      }
     }).catch(function(){
       statusEl.textContent = "Search is temporarily unavailable.";
     });
   }
 
+  if (searchMoreEl){
+    searchMoreEl.addEventListener("click", function(){ runSearch(true); });
+  }
+
   form.addEventListener("submit", function(e){
     e.preventDefault();
-    runSearch();
+    runSearch(false);
   });
 
   if (entityTypeEl){
