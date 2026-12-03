@@ -439,7 +439,13 @@
           <input type="search" id="q" name="q" placeholder="Search onion sites, leaks, marketplaces…" autocomplete="off">
           <button type="submit">Search</button>
         </form>
-        <div class="search-extras"><button type="button" class="link-btn" id="clusters-toggle">Clone clusters</button></div>
+        <div class="search-extras" style="align-items:center; flex-wrap:wrap">
+          <button type="button" class="link-btn" id="clusters-toggle">Clone clusters</button>
+          <label style="display:inline-flex; align-items:center; gap:0.35rem; color:var(--ink-soft); cursor:pointer">
+            <input type="checkbox" id="homepage-only" checked>
+            <span>Homepage only (1 per site)</span>
+          </label>
+        </div>
       </div>
       <div class="stats-strip" id="stats-strip"></div>
     </header>
@@ -802,6 +808,7 @@
   var statusEl = document.getElementById("status-line");
   var resultsEl = document.getElementById("results");
   var searchMoreEl = document.getElementById("search-more");
+  var homepageOnlyEl = document.getElementById("homepage-only");
 
   function renderChips(){
     railEl.innerHTML = "";
@@ -986,6 +993,7 @@
     if (q) url += "&q=" + encodeURIComponent(q);
     if (state.category) url += "&category=" + encodeURIComponent(state.category);
     if (isSemantic) url += "&semantic=true";
+    if (homepageOnlyEl && homepageOnlyEl.checked) url += "&homepage_only=true";
 
     fetch(url, {credentials: "same-origin"}).then(function(r){
       return r.json().then(function(data){ return {status: r.status, data: data}; });
@@ -1029,7 +1037,13 @@
 
   if (entityTypeEl){
     entityTypeEl.addEventListener("change", function(){
-      if (input.value.trim()) runSearch();
+      if (input.value.trim()) runSearch(false);
+    });
+  }
+
+  if (homepageOnlyEl){
+    homepageOnlyEl.addEventListener("change", function(){
+      runSearch(false);
     });
   }
 

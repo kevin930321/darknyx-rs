@@ -137,6 +137,7 @@ struct SearchParams {
     limit: Option<usize>,
     offset: Option<usize>,
     semantic: Option<String>,
+    homepage_only: Option<String>,
 }
 
 async fn search(
@@ -159,6 +160,7 @@ async fn search(
     let limit = params.limit.unwrap_or(20).clamp(1, 100);
     let offset = params.offset.unwrap_or(0);
     let semantic = params.semantic.as_deref() == Some("true");
+    let homepage_only = params.homepage_only.as_deref() == Some("true");
 
     match state.db.search_pages(
         &state.tantivy,
@@ -168,6 +170,7 @@ async fn search(
         limit,
         offset,
         semantic,
+        homepage_only,
     ) {
         Ok(v) => Json(v).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),

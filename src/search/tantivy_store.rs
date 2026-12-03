@@ -339,7 +339,7 @@ impl TantivyStore {
     }
 }
 
-fn truncate_snippet(text: &str, max_chars: usize) -> String {
+pub fn truncate_snippet(text: &str, max_chars: usize) -> String {
     let mut chars = text.chars();
     let head: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
