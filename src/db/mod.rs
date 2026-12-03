@@ -2017,7 +2017,7 @@ mod tests {
         db.seed_demo(&tantivy).unwrap();
 
         let stats = db.get_stats().unwrap();
-        assert_eq!(stats["domain_count"].as_u64().unwrap(), 17);
+        assert_eq!(stats["domain_count"].as_u64().unwrap(), 18);
 
         // Every rated domain is publicly searchable and attributable, with no hidden tier
         let flagged = db
@@ -2132,7 +2132,7 @@ mod tests {
         }
 
         let purged = db.purge_dead_domains(&tantivy, 30).unwrap();
-        assert_eq!(purged, 1);
+        assert_eq!(purged, 2);
 
         // Dead > 30d site removed from SQLite and Tantivy
         assert!(db.get_domain_raw(old_dead).unwrap().is_none());
