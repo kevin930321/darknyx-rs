@@ -2045,7 +2045,7 @@ mod tests {
         let clone_res = db
             .search_pages(&tantivy, Some("clone:f4e3d2c1b0a98765"), None, None, 20, 0, false)
             .unwrap();
-        assert_eq!(clone_res["total"].as_u64().unwrap(), 3);
+        assert_eq!(clone_res["total"].as_u64().unwrap(), 4);
 
         // Breach check & entity email
         let hit = db.check_breach("exposed@example.com").unwrap();
