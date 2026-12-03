@@ -12,8 +12,22 @@ env:
 
 jobs:
   build-and-test:
-    name: Build & Test (Linux x86_64)
-    runs-on: ubuntu-latest
+    name: Build & Test (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x86_64
+            os: ubuntu-latest
+            artifact: darknyx-linux-x86_64
+            binary: target/release/darknyx
+            help_cmd: ./target/release/darknyx --help
+          - label: Windows x86_64
+            os: windows-latest
+            artifact: darknyx-windows-x86_64
+            binary: target/release/darknyx.exe
+            help_cmd: .\target\release\darknyx.exe --help
 
     steps:
       - name: Checkout repository
@@ -32,11 +46,11 @@ jobs:
         run: cargo build --release --verbose
 
       - name: Verify CLI help output
-        run: ./target/release/darknyx --help
+        run: ${{ matrix.help_cmd }}
 
       - name: Upload release binary artifact
         uses: actions/upload-artifact@v4
         with:
-          name: darknyx-linux-x86_64
-          path: target/release/darknyx
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.binary }}
           retention-days: 14
