@@ -361,6 +361,98 @@
   .cc-tag.bad{ background:var(--bad-soft); color:var(--bad); font-weight:600; }
   .cc-show{ margin-top:0.35rem; font:inherit; font-size:0.8rem; padding:0.25rem 0.8rem; border-radius:6px; border:1px solid var(--line-strong); background:var(--paper-raised); color:var(--ink); cursor:pointer; }
   .cc-show:hover{ border-color:var(--accent); color:var(--accent); }
+
+  /* Images & Videos tabs */
+  .media-grid{ display:grid; grid-template-columns:repeat(auto-fill, minmax(220px, 1fr)); gap:1rem; }
+  .video-grid{ display:grid; grid-template-columns:repeat(auto-fill, minmax(290px, 1fr)); gap:1.1rem; }
+  .media-card{
+    border:1px solid var(--line); background:var(--paper-raised); border-radius:10px;
+    overflow:hidden; box-shadow:var(--shadow); display:flex; flex-direction:column;
+  }
+  .media-thumb-box{
+    position:relative; aspect-ratio:16 / 10; background:var(--paper);
+    overflow:hidden; border-bottom:1px solid var(--line); cursor:pointer;
+  }
+  .media-thumb-img{
+    width:100%; height:100%; object-fit:cover; display:block;
+    transition:transform 0.2s ease, filter 0.2s ease;
+  }
+  .media-card:hover .media-thumb-img:not(.blurred){ transform:scale(1.03); }
+  .media-thumb-img.blurred{ filter:blur(18px) brightness(0.65); transform:scale(1.08); }
+  .media-blur-overlay{
+    position:absolute; inset:0; display:flex; flex-direction:column; align-items:center;
+    justify-content:center; gap:0.45rem; background:rgba(15,17,19,0.55); color:#fff;
+    text-align:center; padding:0.75rem; font-size:0.78rem;
+  }
+  .media-reveal-btn{
+    font-family:"IBM Plex Mono",monospace; font-size:0.72rem; padding:0.3rem 0.72rem;
+    border-radius:999px; border:1px solid rgba(255,255,255,0.45);
+    background:rgba(0,0,0,0.62); color:#fff; cursor:pointer;
+  }
+  .media-reveal-btn:hover{ background:rgba(181,88,30,0.85); border-color:transparent; }
+  .media-placeholder{
+    width:100%; height:100%; display:flex; flex-direction:column; align-items:center;
+    justify-content:center; gap:0.35rem; padding:0.9rem; text-align:center;
+    color:var(--ink-faint); font-size:0.78rem;
+  }
+  .media-corner-badge{
+    position:absolute; top:0.5rem; left:0.5rem; font-family:"IBM Plex Mono",monospace;
+    font-size:0.65rem; text-transform:uppercase; letter-spacing:0.04em;
+    padding:0.15rem 0.45rem; border-radius:6px; background:rgba(21,24,26,0.82); color:#f6f4ee;
+  }
+  .media-dim-badge{
+    position:absolute; bottom:0.5rem; left:0.5rem; font-family:"IBM Plex Mono",monospace;
+    font-size:0.65rem; padding:0.14rem 0.45rem; border-radius:6px;
+    background:rgba(21,24,26,0.82); color:#f6f4ee;
+  }
+  .video-duration{
+    position:absolute; bottom:0.5rem; right:0.5rem; font-family:"IBM Plex Mono",monospace;
+    font-size:0.68rem; font-weight:600; padding:0.16rem 0.48rem; border-radius:6px;
+    background:rgba(21,24,26,0.88); color:#fff;
+  }
+  .video-play-badge{
+    position:absolute; inset:0; margin:auto; width:44px; height:44px; border-radius:999px;
+    background:rgba(21,24,26,0.78); border:1px solid rgba(255,255,255,0.35); color:#fff;
+    display:flex; align-items:center; justify-content:center; pointer-events:none;
+  }
+  .media-card-body{ padding:0.85rem 0.95rem; display:flex; flex-direction:column; gap:0.42rem; flex:1; }
+  .media-title{
+    font-family:"Source Serif 4",Georgia,serif; font-size:0.95rem; font-weight:600; line-height:1.35; margin:0;
+    display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;
+  }
+  .media-ctx{
+    font-size:0.8rem; color:var(--ink-soft); margin:0;
+    display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;
+  }
+  .media-meta-row{ display:flex; align-items:center; gap:0.4rem; flex-wrap:wrap; }
+  .media-domain{ font-family:"IBM Plex Mono",monospace; font-size:0.72rem; color:var(--ink-faint); word-break:break-all; }
+  .media-actions{
+    margin-top:auto; padding-top:0.35rem; display:flex; align-items:center;
+    justify-content:space-between; gap:0.6rem; flex-wrap:wrap;
+  }
+  .media-actions a, .media-actions button{
+    color:var(--accent-2); text-decoration:none; font-family:"IBM Plex Mono",monospace;
+    font-size:0.74rem; background:none; border:none; padding:0; cursor:pointer;
+  }
+  .media-actions a:hover, .media-actions button:hover{ text-decoration:underline; color:var(--accent); }
+
+  .media-lightbox-backdrop{
+    position:fixed; inset:0; background:rgba(12,14,16,0.72); z-index:950;
+    display:flex; align-items:center; justify-content:center; padding:1.2rem;
+  }
+  .media-lightbox-backdrop[hidden]{ display:none; }
+  .media-lightbox{
+    width:min(820px, 100%); max-height:90vh; overflow-y:auto;
+    background:var(--paper-raised); color:var(--ink); border:1px solid var(--line-strong);
+    border-radius:12px; box-shadow:0 18px 50px rgba(0,0,0,0.4); padding:1.2rem 1.3rem;
+  }
+  .media-lightbox-head{ display:flex; align-items:flex-start; justify-content:space-between; gap:1rem; margin-bottom:0.8rem; }
+  .media-lightbox-head h3{ font-family:"Source Serif 4",Georgia,serif; font-size:1.1rem; margin:0; }
+  .media-lightbox-img{
+    width:100%; max-height:60vh; object-fit:contain; border-radius:8px;
+    border:1px solid var(--line); background:var(--paper); display:block; margin-bottom:0.9rem;
+  }
+  .media-lightbox-meta{ font-size:0.86rem; color:var(--ink-soft); display:flex; flex-direction:column; gap:0.4rem; }
 </style>
 </head>
 <body>
@@ -400,6 +492,8 @@
       <p class="tagline">A free dark web search engine and threat intelligence platform from NexVision Lab OSINT — marketplace monitoring, ransomware leak tracking, and content classification, indexed over Tor.</p>
       <nav class="tabs" id="tabs">
         <button type="button" class="tab active" data-tab="search">Search</button>
+        <button type="button" class="tab" data-tab="images">Images</button>
+        <button type="button" class="tab" data-tab="videos">Videos</button>
         <button type="button" class="tab" data-tab="ransomware">Ransomware Activity</button>
         <button type="button" class="tab" data-tab="telegram">Telegram</button>
         <button type="button" class="tab" data-tab="marketplace">Marketplace Trends</button>
@@ -487,6 +581,20 @@
             <div class="tg-more"><button type="button" class="chip" id="search-more" style="display:none">Show more</button></div>
           </div>
         </div>
+      </div>
+      <div id="view-images" style="display:none">
+        <div class="chips" id="images-source-chips"></div>
+        <div class="chips" id="images-format-chips" style="margin-top:0.55rem"></div>
+        <div class="status-line" id="images-status" style="margin-top:1rem"></div>
+        <div class="media-grid" id="images-grid"></div>
+        <div class="tg-more"><button type="button" class="chip" id="images-more" style="display:none">Show more</button></div>
+      </div>
+      <div id="view-videos" style="display:none">
+        <div class="chips" id="videos-source-chips"></div>
+        <div class="chips" id="videos-format-chips" style="margin-top:0.55rem"></div>
+        <div class="status-line" id="videos-status" style="margin-top:1rem"></div>
+        <div class="video-grid" id="videos-grid"></div>
+        <div class="tg-more"><button type="button" class="chip" id="videos-more" style="display:none">Show more</button></div>
       </div>
       <div id="view-ransomware" style="display:none">
         <div class="chips" id="group-chips"></div>
@@ -865,9 +973,13 @@
       var discoveryHtml = discoveredTotal
         ? "<span><b>" + (dc.verified || 0) + "</b> discovered via link-following</span>"
         : "";
+      var extras = "";
+      if (d.image_count) extras += "<span><b>" + d.image_count + "</b> images</span>";
+      if (d.video_count) extras += "<span><b>" + d.video_count + "</b> videos</span>";
       statsEl.innerHTML =
         "<span><b>" + d.domain_count + "</b> onion domains indexed</span>" +
         "<span><b>" + d.page_count + "</b> pages crawled</span>" +
+        extras +
         discoveryHtml;
       categoryCounts = d.category_counts || {};
       renderChips();
@@ -1054,7 +1166,13 @@
 
   form.addEventListener("submit", function(e){
     e.preventDefault();
-    runSearch(false);
+    if (activeTab === "images") {
+      loadMedia("image", false);
+    } else if (activeTab === "videos") {
+      loadMedia("video", false);
+    } else {
+      runSearch(false);
+    }
   });
 
   if (entityTypeEl){
@@ -1819,11 +1937,304 @@
       });
   });
 
+  // --- Images & Videos tabs ---
+  var MEDIA_PAGE = 24;
+  var activeTab = "search";
+  var searchExtrasEl = document.querySelector(".search-extras");
+  var defaultPlaceholder = input.getAttribute("placeholder") || "Search onion sites, leaks, marketplaces…";
+
+  var mediaState = {
+    image: { source: null, format: null, offset: 0, loaded: false, lastQuery: "" },
+    video: { source: null, format: null, offset: 0, loaded: false, lastQuery: "" }
+  };
+
+  var mediaEls = {
+    image: {
+      sourceChips: document.getElementById("images-source-chips"),
+      formatChips: document.getElementById("images-format-chips"),
+      status: document.getElementById("images-status"),
+      grid: document.getElementById("images-grid"),
+      more: document.getElementById("images-more")
+    },
+    video: {
+      sourceChips: document.getElementById("videos-source-chips"),
+      formatChips: document.getElementById("videos-format-chips"),
+      status: document.getElementById("videos-status"),
+      grid: document.getElementById("videos-grid"),
+      more: document.getElementById("videos-more")
+    }
+  };
+
+  var lightboxBackdrop = document.createElement("div");
+  lightboxBackdrop.className = "media-lightbox-backdrop";
+  lightboxBackdrop.hidden = true;
+  lightboxBackdrop.innerHTML =
+    '<div class="media-lightbox" role="dialog" aria-modal="true" aria-labelledby="lb-title">' +
+    '<div class="media-lightbox-head"><h3 id="lb-title">Image preview</h3>' +
+    '<button type="button" class="cc-close" id="lb-close">Close</button></div>' +
+    '<img class="media-lightbox-img" id="lb-img" alt="">' +
+    '<div class="media-lightbox-meta" id="lb-meta"></div>' +
+    '</div>';
+  document.body.appendChild(lightboxBackdrop);
+
+  function closeLightbox(){
+    lightboxBackdrop.hidden = true;
+    var img = lightboxBackdrop.querySelector("#lb-img");
+    if (img) img.removeAttribute("src");
+  }
+  lightboxBackdrop.querySelector("#lb-close").addEventListener("click", closeLightbox);
+  lightboxBackdrop.addEventListener("click", function(e){
+    if (e.target === lightboxBackdrop) closeLightbox();
+  });
+  document.addEventListener("keydown", function(e){
+    if (e.key === "Escape" && !lightboxBackdrop.hidden) closeLightbox();
+  });
+
+  function openLightbox(item){
+    var img = lightboxBackdrop.querySelector("#lb-img");
+    var titleEl = lightboxBackdrop.querySelector("#lb-title");
+    var metaEl = lightboxBackdrop.querySelector("#lb-meta");
+    titleEl.textContent = item.alt_text || item.domain || "Image preview";
+    if (item.thumb_url) {
+      img.src = item.thumb_url;
+      img.style.display = "block";
+    } else {
+      img.style.display = "none";
+    }
+    var sev = (item.safety_rating && item.safety_rating.severity) || "neutral";
+    var label = (item.safety_rating && item.safety_rating.label) || "Unrated";
+    var dims = (item.width && item.height) ? (item.width + "×" + item.height + " px · ") : "";
+    metaEl.innerHTML =
+      '<div class="media-meta-row">' +
+      '<span class="badge ' + sev + '">' + escapeHtml(label) + '</span>' +
+      '<span class="badge category">' + escapeHtml(item.content_category || "other") + '</span>' +
+      '<span class="mono" style="font-size:0.76rem">' + escapeHtml((item.mime_or_ext || "img").toUpperCase()) + '</span>' +
+      (dims ? '<span class="mono" style="font-size:0.76rem">' + escapeHtml(dims) + '</span>' : '') +
+      '</div>' +
+      (item.context_text ? '<div>' + escapeHtml(item.context_text) + '</div>' : '') +
+      '<div class="mono" style="font-size:0.76rem; word-break:break-all">Source: ' + escapeHtml(item.domain) + '</div>' +
+      '<div class="media-actions">' +
+      '<a href="' + escapeHtml(item.page_url) + '" target="_blank" rel="noopener noreferrer">Open source page →</a>' +
+      '<a href="' + escapeHtml(item.media_url) + '" target="_blank" rel="noopener noreferrer">Direct media URL ↗</a>' +
+      '</div>';
+    lightboxBackdrop.hidden = false;
+  }
+
+  function renderMediaChips(mtype, sources, formats){
+    var st = mediaState[mtype];
+    var els = mediaEls[mtype];
+    els.sourceChips.innerHTML = "";
+    var srcList = [
+      { key: null, label: "All sources" },
+      { key: "onion", label: ".onion" + (sources && sources.onion ? " (" + sources.onion + ")" : "") },
+      { key: "telegram", label: "Telegram" + (sources && sources.telegram ? " (" + sources.telegram + ")" : "") }
+    ];
+    srcList.forEach(function(opt){
+      if (opt.key && (!sources || !sources[opt.key])) return;
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "chip" + (st.source === opt.key ? " active" : "");
+      btn.textContent = opt.label;
+      btn.addEventListener("click", function(){
+        st.source = (st.source === opt.key) ? null : opt.key;
+        loadMedia(mtype, false);
+      });
+      els.sourceChips.appendChild(btn);
+    });
+
+    els.formatChips.innerHTML = "";
+    var fmtKeys = formats ? Object.keys(formats) : [];
+    if (fmtKeys.length > 0){
+      var allFmt = document.createElement("button");
+      allFmt.type = "button";
+      allFmt.className = "chip" + (st.format === null ? " active" : "");
+      allFmt.textContent = "All formats";
+      allFmt.addEventListener("click", function(){
+        st.format = null;
+        loadMedia(mtype, false);
+      });
+      els.formatChips.appendChild(allFmt);
+      fmtKeys.forEach(function(fk){
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "chip" + (st.format === fk ? " active" : "");
+        btn.textContent = fk.toUpperCase() + " (" + formats[fk] + ")";
+        btn.addEventListener("click", function(){
+          st.format = (st.format === fk) ? null : fk;
+          loadMedia(mtype, false);
+        });
+        els.formatChips.appendChild(btn);
+      });
+    }
+  }
+
+  function buildMediaCard(mtype, item){
+    var card = document.createElement("div");
+    card.className = "media-card";
+    var sev = (item.safety_rating && item.safety_rating.severity) || "neutral";
+    var label = (item.safety_rating && item.safety_rating.label) || "Unrated";
+    var risky = (sev === "warn" || sev === "bad");
+    var fmtLabel = (item.mime_or_ext || (mtype === "video" ? "video" : "img")).toUpperCase();
+    var dimsLabel = (item.width && item.height) ? (item.width + "×" + item.height) : "";
+
+    var thumbBox = document.createElement("div");
+    thumbBox.className = "media-thumb-box";
+
+    if (item.thumb_url) {
+      var img = document.createElement("img");
+      img.className = "media-thumb-img" + (risky ? " blurred" : "");
+      img.src = item.thumb_url;
+      img.alt = item.alt_text || item.domain || "";
+      img.loading = "lazy";
+      img.addEventListener("error", function(){
+        thumbBox.innerHTML = '<div class="media-placeholder"><span>Preview unavailable</span></div>';
+      });
+      thumbBox.appendChild(img);
+
+      if (risky) {
+        var overlay = document.createElement("div");
+        overlay.className = "media-blur-overlay";
+        overlay.innerHTML = '<span>' + escapeHtml(label) + ' content</span>';
+        var revBtn = document.createElement("button");
+        revBtn.type = "button";
+        revBtn.className = "media-reveal-btn";
+        revBtn.textContent = "Reveal";
+        revBtn.addEventListener("click", function(e){
+          e.stopPropagation();
+          img.classList.remove("blurred");
+          overlay.remove();
+        });
+        overlay.appendChild(revBtn);
+        thumbBox.appendChild(overlay);
+      }
+    } else {
+      var ph = document.createElement("div");
+      ph.className = "media-placeholder";
+      ph.innerHTML =
+        '<strong class="mono">' + escapeHtml(fmtLabel) + '</strong>' +
+        '<span>' + (risky ? ('Thumbnail withheld (' + escapeHtml(label) + ')') : (mtype === "video" ? "No poster image captured" : "Thumbnail not cached")) + '</span>';
+      thumbBox.appendChild(ph);
+    }
+
+    var corner = document.createElement("span");
+    corner.className = "media-corner-badge";
+    corner.textContent = fmtLabel;
+    thumbBox.appendChild(corner);
+
+    if (dimsLabel) {
+      var dimEl = document.createElement("span");
+      dimEl.className = "media-dim-badge";
+      dimEl.textContent = dimsLabel;
+      thumbBox.appendChild(dimEl);
+    }
+
+    if (mtype === "video") {
+      var play = document.createElement("div");
+      play.className = "video-play-badge";
+      play.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="8,5 19,12 8,19"/></svg>';
+      thumbBox.appendChild(play);
+      if (item.duration_label) {
+        var dur = document.createElement("span");
+        dur.className = "video-duration";
+        dur.textContent = item.duration_label;
+        thumbBox.appendChild(dur);
+      }
+    } else if (item.thumb_url) {
+      thumbBox.addEventListener("click", function(){
+        if (!thumbBox.querySelector(".media-blur-overlay")) openLightbox(item);
+      });
+    }
+
+    var body = document.createElement("div");
+    body.className = "media-card-body";
+    var titleText = item.alt_text || item.domain || "(untitled media)";
+    var seen = timeAgo(item.discovered_at);
+    body.innerHTML =
+      '<div class="media-meta-row">' +
+      '<span class="badge ' + sev + '">' + escapeHtml(label) + '</span>' +
+      '<span class="badge category">' + escapeHtml(item.source_kind === "telegram" ? "Telegram" : ".onion") + '</span>' +
+      (seen ? '<span class="tg-when">' + escapeHtml(seen) + '</span>' : '') +
+      '</div>' +
+      '<h3 class="media-title">' + escapeHtml(titleText) + '</h3>' +
+      (item.context_text ? '<p class="media-ctx">' + escapeHtml(item.context_text) + '</p>' : '') +
+      '<div class="media-domain">' + escapeHtml(item.domain) + '</div>' +
+      '<div class="media-actions">' +
+      '<a href="' + escapeHtml(item.page_url) + '" target="_blank" rel="noopener noreferrer">Source page →</a>' +
+      '<a href="' + escapeHtml(item.media_url) + '" target="_blank" rel="noopener noreferrer">' + (mtype === "video" ? "Media link ↗" : "Image URL ↗") + '</a>' +
+      '</div>';
+
+    if (mtype === "image" && item.thumb_url) {
+      var inspectBtn = document.createElement("button");
+      inspectBtn.type = "button";
+      inspectBtn.textContent = "Preview";
+      inspectBtn.addEventListener("click", function(){ openLightbox(item); });
+      body.querySelector(".media-actions").prepend(inspectBtn);
+    }
+
+    card.appendChild(thumbBox);
+    card.appendChild(body);
+    return card;
+  }
+
+  function loadMedia(mtype, append){
+    var st = mediaState[mtype];
+    var els = mediaEls[mtype];
+    var q = input.value.trim();
+    st.lastQuery = q;
+    st.loaded = true;
+    if (!append) {
+      st.offset = 0;
+      els.grid.innerHTML = "";
+    }
+    els.more.style.display = "none";
+    els.status.textContent = q ? ("Searching " + mtype + "s…") : ("Loading indexed " + mtype + "s…");
+
+    var url = API + "/media/search?type=" + encodeURIComponent(mtype) + "&limit=" + MEDIA_PAGE + "&offset=" + st.offset;
+    if (q) url += "&q=" + encodeURIComponent(q);
+    if (st.format) url += "&format=" + encodeURIComponent(st.format);
+    if (st.source) url += "&source=" + encodeURIComponent(st.source);
+
+    fetch(url, {credentials: "same-origin"}).then(function(r){
+      return r.json().then(function(data){ return {status: r.status, data: data}; });
+    }).then(function(res){
+      var data = res.data;
+      if (res.status === 429) {
+        els.status.textContent = data.detail || "Daily search limit reached. Try again tomorrow.";
+        return;
+      }
+      if (data.error) {
+        els.status.textContent = data.error;
+        return;
+      }
+      renderMediaChips(mtype, data.sources || {}, data.formats || {});
+      var noun = mtype === "video" ? "video" : "image";
+      els.status.textContent = data.total + " " + noun + (data.total === 1 ? "" : "s") +
+        (q ? " matching \u201c" + q + "\u201d" : " indexed");
+
+      if (!append && (!data.results || data.results.length === 0)) {
+        els.grid.innerHTML = '<div class="empty">No ' + noun + 's matched. Try a broader query or clear filters.</div>';
+        return;
+      }
+      data.results.forEach(function(item){
+        els.grid.appendChild(buildMediaCard(mtype, item));
+      });
+      st.offset += data.count;
+      if (st.offset < data.total) els.more.style.display = "";
+    }).catch(function(){
+      els.status.textContent = "Media search is temporarily unavailable.";
+    });
+  }
+
+  mediaEls.image.more.addEventListener("click", function(){ loadMedia("image", true); });
+  mediaEls.video.more.addEventListener("click", function(){ loadMedia("video", true); });
+
   // --- Tab switching ---
   var tabButtons = document.querySelectorAll(".tab");
   var searchControlsEl = document.getElementById("search-controls");
   var views = {
     search: document.getElementById("view-search"),
+    images: document.getElementById("view-images"),
+    videos: document.getElementById("view-videos"),
     ransomware: document.getElementById("view-ransomware"),
     telegram: document.getElementById("view-telegram"),
     marketplace: document.getElementById("view-marketplace"),
@@ -1831,38 +2242,59 @@
     guide: document.getElementById("view-guide")
   };
 
+  function activateTab(tab){
+    if (!views[tab]) tab = "search";
+    activeTab = tab;
+    tabButtons.forEach(function(b){ b.classList.toggle("active", b.getAttribute("data-tab") === tab); });
+    Object.keys(views).forEach(function(key){
+      views[key].style.display = (key === tab) ? "" : "none";
+    });
+    var isSearchLike = (tab === "search" || tab === "images" || tab === "videos");
+    searchControlsEl.style.display = isSearchLike ? "" : "none";
+    if (entityTypeEl) entityTypeEl.style.display = (tab === "search") ? "" : "none";
+    if (searchExtrasEl) searchExtrasEl.style.display = (tab === "search") ? "flex" : "none";
+    if (tab === "images") {
+      input.setAttribute("placeholder", "Search indexed images by alt text, domain, filename…");
+      var qNow = input.value.trim();
+      if (!mediaState.image.loaded || mediaState.image.lastQuery !== qNow) loadMedia("image", false);
+    } else if (tab === "videos") {
+      input.setAttribute("placeholder", "Search indexed video metadata by title, domain, format…");
+      var qVid = input.value.trim();
+      if (!mediaState.video.loaded || mediaState.video.lastQuery !== qVid) loadMedia("video", false);
+    } else if (tab === "search") {
+      input.setAttribute("placeholder", defaultPlaceholder);
+    } else if (tab === "ransomware" && !ransomwareState.loaded){
+      ransomwareState.loaded = true;
+      loadRansomware();
+    } else if (tab === "telegram" && !tgState.loaded){
+      tgState.loaded = true;
+      loadTgChannels();
+      loadTelegram(false);
+    } else if (tab === "marketplace" && !marketplaceLoaded){
+      marketplaceLoaded = true;
+      loadMarketplaceTrends();
+    }
+  }
+
   tabButtons.forEach(function(btn){
     btn.addEventListener("click", function(){
-      var tab = btn.getAttribute("data-tab");
-      tabButtons.forEach(function(b){ b.classList.toggle("active", b === btn); });
-      Object.keys(views).forEach(function(key){
-        views[key].style.display = (key === tab) ? "" : "none";
-      });
-      searchControlsEl.style.display = (tab === "search") ? "" : "none";
-
-      if (tab === "ransomware" && !ransomwareState.loaded){
-        ransomwareState.loaded = true;
-        loadRansomware();
-      } else if (tab === "telegram" && !tgState.loaded){
-        tgState.loaded = true;
-        loadTgChannels();
-        loadTelegram(false);
-      } else if (tab === "marketplace" && !marketplaceLoaded){
-        marketplaceLoaded = true;
-        loadMarketplaceTrends();
-      }
+      activateTab(btn.getAttribute("data-tab"));
     });
   });
 
   renderChips();
   loadStats();
-  // Reads ?q= from the URL on load so a shared/bookmarked search link
-  // (and the JSON-LD SearchAction target in <head>, which claims exactly
-  // this) actually works, not just describes a capability that doesn't
-  // exist. Falls through to runSearch()'s own start-prompt when absent.
-  var initialQuery = new URLSearchParams(window.location.search).get("q");
+  // Reads ?q= and ?tab= from the URL on load so a shared/bookmarked search link
+  // (and the JSON-LD SearchAction target in <head>) works seamlessly.
+  var urlParams = new URLSearchParams(window.location.search);
+  var initialQuery = urlParams.get("q");
+  var initialTab = urlParams.get("tab");
   if (initialQuery) input.value = initialQuery;
-  runSearch();
+  if (initialTab && views[initialTab] && initialTab !== "search") {
+    activateTab(initialTab);
+  } else {
+    runSearch();
+  }
 })();
 </script>
 </body>

@@ -55,4 +55,36 @@ impl TorClient {
         let text = resp.text().await?;
         Ok(text.chars().take(1_500_000).collect())
     }
+
+    pub async fn fetch_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| anyhow!("TOR_PROXY is not configured"))?;
+
+        let resp = client.get(url).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(anyhow!("HTTP status {status}"));
+        }
+        if let Some(len) = resp.content_length() {
+            if len as usize > max_bytes {
+                return Err(anyhow!("media exceeds max_bytes ({len})"));
+            }
+        }
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_lowercase();
+        if !ct.is_empty() && !ct.starts_with("image/") && !ct.contains("octet-stream") {
+            return Err(anyhow!("non-image content-type: {ct}"));
+        }
+        let bytes = resp.bytes().await?;
+        if bytes.len() > max_bytes {
+            return Err(anyhow!("downloaded media exceeds max_bytes"));
+        }
+        Ok(bytes.to_vec())
+    }
 }

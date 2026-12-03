@@ -75,6 +75,7 @@ async fn main() -> Result<()> {
     match cli.command.unwrap_or(Commands::Serve { no_scheduler: false }) {
         Commands::SeedDemo => {
             db.seed_demo(&tantivy)?;
+            db.seed_demo_media_thumbs(&config.data_dir)?;
             info!("Demo dataset seeded cleanly.");
         }
         Commands::ImportSeeds { path } => {
@@ -92,7 +93,7 @@ async fn main() -> Result<()> {
                     warn!("RansomLook sync error: {e}");
                     0
                 });
-            let tg = sync_telegram_channels(&db, &config.telegram_channels)
+            let tg = sync_telegram_channels(&db, &config.telegram_channels, &config.data_dir)
                 .await
                 .unwrap_or_else(|e| {
                     warn!("Telegram sync error: {e}");
@@ -109,10 +110,16 @@ async fn main() -> Result<()> {
             if config.seed_demo_if_empty && db.is_empty()? {
                 info!("Database is empty and DARKNYX_SEED_DEMO=true — seeding demo data...");
                 db.seed_demo(&tantivy)?;
-            } else if tantivy.num_docs() == 0 {
-                let rebuilt = db.rebuild_tantivy_from_db(&tantivy)?;
-                if rebuilt > 0 {
-                    info!("Rebuilt Tantivy index with {rebuilt} pages from SQLite.");
+                db.seed_demo_media_thumbs(&config.data_dir)?;
+            } else {
+                if tantivy.num_docs() == 0 {
+                    let rebuilt = db.rebuild_tantivy_from_db(&tantivy)?;
+                    if rebuilt > 0 {
+                        info!("Rebuilt Tantivy index with {rebuilt} pages from SQLite.");
+                    }
+                }
+                if config.seed_demo_if_empty {
+                    let _ = db.seed_demo_media_thumbs(&config.data_dir);
                 }
             }
 
@@ -159,7 +166,7 @@ fn spawn_scheduler(config: Config, db: Db, tantivy: Arc<TantivyStore>) {
                     Err(e) => warn!("Scheduler RansomLook sync skipped/failed: {e}"),
                     _ => {}
                 }
-                match sync_telegram_channels(&db_intel, &channels).await {
+                match sync_telegram_channels(&db_intel, &channels, &data_dir_intel).await {
                     Ok(n) if n > 0 => info!("Scheduler: synced {n} new Telegram posts"),
                     Err(e) => warn!("Scheduler Telegram sync skipped/failed: {e}"),
                     _ => {}

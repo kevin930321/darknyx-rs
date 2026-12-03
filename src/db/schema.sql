@@ -132,3 +132,30 @@ CREATE TABLE IF NOT EXISTS digest_subscriptions (
     active INTEGER NOT NULL DEFAULT 1,
     subscribed_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS media_assets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_type TEXT NOT NULL,
+    source_kind TEXT NOT NULL DEFAULT 'onion',
+    page_id INTEGER,
+    domain TEXT NOT NULL,
+    page_url TEXT NOT NULL,
+    media_url TEXT NOT NULL,
+    poster_url TEXT,
+    thumb_path TEXT,
+    alt_text TEXT NOT NULL DEFAULT '',
+    context_text TEXT NOT NULL DEFAULT '',
+    mime_or_ext TEXT NOT NULL DEFAULT '',
+    width INTEGER,
+    height INTEGER,
+    duration_label TEXT,
+    safety_rating TEXT NOT NULL DEFAULT 'unrated',
+    content_category TEXT NOT NULL DEFAULT 'other',
+    discovered_at TEXT NOT NULL,
+    UNIQUE(page_url, media_url),
+    FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_media_type_discovered ON media_assets(media_type, discovered_at DESC);
+CREATE INDEX IF NOT EXISTS idx_media_domain ON media_assets(domain);
+

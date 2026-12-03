@@ -13,6 +13,7 @@
   - Clone clusters 抽屜面板與 `clone:<code>` 查詢語法。
   - 37 種 OSINT 實體搜尋 + Email SHA-256 外洩查詢 + 近期 CVE 統計。
   - 安全分級 (`Verified` / `Unrated` / `Suspicious` / `Dangerous`) 僅為資訊性標籤，不做任何自動隱匿或下架。`csam-confirmed` 不具特殊地位，與其他分級一樣照常索引、搜尋與顯示；PII 於搜尋摘要中自動遮罩 (`redact`)。
+  - **Images / Videos 分頁（純 Rust 媒體搜尋）**：從已爬取的 `.onion` 頁面與公開 Telegram 頻道自動擷取圖片 (`<img>`、`og:image`、圖片連結) 與影片 (`<video>`、`<source>`、影片連結 + `poster`) 中繼資料；僅針對安全/中性評級（`Verified` / `Unrated`）在本機以純 Rust `image` crate 解碼並重繪為最大 400px 的 PNG 縮圖快取（去除 EXIF），高風險內容僅索引中繼資料不快取縮圖並套用模糊防護；支援依來源（`.onion` / `Telegram`）與格式篩選、圖片燈箱預覽及點擊跳轉來源頁面。
   - Ransomware Activity（含 RansomLook 群組鏡像即時查詢 1h 快取、Base64 鏡像預覽圖與受害者截圖純 Rust 解碼儲存、Watchlist Regex Webhook 與追溯比對）、Telegram 公開頻道抓取（7 天視窗 + 30 天自動清除）、Marketplace Trends 價格彙整。
   - 全套 OSINT 工具：網址安全檢查、假網拍偵測、詐騙訊息／求職詐騙／釣魚信件分析（含最多 3 個連結實測）、QR Code 解碼與連結驗證（純 Rust `image` + `rqrr`）、圖片 EXIF/XMP/ICC 偵測與清除（`img-parts` + `image`）、Email 暴露檢查、Tor Browser 設定自我檢測、站點檢舉與 `.onion` 所有權驗證。
 

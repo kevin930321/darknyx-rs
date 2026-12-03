@@ -4,6 +4,7 @@ use crate::safety::labels::{
 use crate::safety::redact::{hash_email, redact};
 use crate::search::semantic::{cosine_similarity, decode_embedding, embed_text, encode_embedding};
 use crate::search::tantivy_store::{truncate_snippet, IndexedPageDoc, TantivyStore};
+use crate::tools::thumb::{generate_demo_thumb_png, media_thumb_path, should_cache_media_thumb};
 use anyhow::{Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -188,6 +189,44 @@ pub struct UpsertPageInput {
     pub email_hashes: Vec<String>,
     pub prices: Vec<UpsertPrice>,
     pub discovery_status: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertMediaInput {
+    pub media_type: String,
+    pub source_kind: String,
+    pub page_id: Option<i64>,
+    pub domain: String,
+    pub page_url: String,
+    pub media_url: String,
+    pub poster_url: Option<String>,
+    pub alt_text: String,
+    pub context_text: String,
+    pub mime_or_ext: String,
+    pub duration_label: Option<String>,
+    pub safety_rating: String,
+    pub content_category: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaHit {
+    pub id: i64,
+    pub media_type: String,
+    pub source_kind: String,
+    pub domain: String,
+    pub page_url: String,
+    pub media_url: String,
+    pub poster_url: Option<String>,
+    pub thumb_url: Option<String>,
+    pub alt_text: String,
+    pub context_text: String,
+    pub mime_or_ext: String,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub duration_label: Option<String>,
+    pub safety_rating: SafetyRatingBadge,
+    pub content_category: String,
+    pub discovered_at: String,
 }
 
 fn random_token(num_bytes: usize) -> String {
@@ -684,9 +723,26 @@ impl Db {
             }
         }
 
+        let image_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM media_assets WHERE media_type = 'image' AND safety_rating != 'csam-confirmed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let video_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM media_assets WHERE media_type = 'video' AND safety_rating != 'csam-confirmed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
         Ok(json!({
             "domain_count": domain_count,
             "page_count": page_count,
+            "image_count": image_count,
+            "video_count": video_count,
             "category_counts": category_counts,
             "rating_counts": rating_counts,
             "discovery_counts": {
@@ -1531,6 +1587,306 @@ impl Db {
         Ok(())
     }
 
+    pub fn upsert_media_assets(
+        &self,
+        items: &[UpsertMediaInput],
+    ) -> Result<Vec<(i64, String, String, Option<String>)>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = now_iso();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut needs_thumb = Vec::new();
+
+        for item in items {
+            tx.execute(
+                "INSERT INTO media_assets
+                 (media_type, source_kind, page_id, domain, page_url, media_url, poster_url, alt_text, context_text, mime_or_ext, duration_label, safety_rating, content_category, discovered_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 ON CONFLICT(page_url, media_url) DO UPDATE SET
+                   alt_text = CASE WHEN excluded.alt_text != '' THEN excluded.alt_text ELSE media_assets.alt_text END,
+                   context_text = CASE WHEN excluded.context_text != '' THEN excluded.context_text ELSE media_assets.context_text END,
+                   poster_url = COALESCE(excluded.poster_url, media_assets.poster_url),
+                   duration_label = COALESCE(excluded.duration_label, media_assets.duration_label),
+                   safety_rating = excluded.safety_rating,
+                   content_category = excluded.content_category",
+                params![
+                    item.media_type,
+                    item.source_kind,
+                    item.page_id,
+                    item.domain,
+                    item.page_url,
+                    item.media_url,
+                    item.poster_url,
+                    item.alt_text,
+                    item.context_text,
+                    item.mime_or_ext,
+                    item.duration_label,
+                    item.safety_rating,
+                    item.content_category,
+                    now
+                ],
+            )?;
+
+            let row: Option<(i64, Option<String>)> = tx
+                .query_row(
+                    "SELECT id, thumb_path FROM media_assets WHERE page_url = ?1 AND media_url = ?2",
+                    params![item.page_url, item.media_url],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+
+            if let Some((id, thumb_path)) = row {
+                if thumb_path.is_none() && should_cache_media_thumb(&item.safety_rating) {
+                    needs_thumb.push((
+                        id,
+                        item.media_type.clone(),
+                        item.media_url.clone(),
+                        item.poster_url.clone(),
+                    ));
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(needs_thumb)
+    }
+
+    pub fn update_media_thumb(
+        &self,
+        media_id: i64,
+        thumb_path: &str,
+        width: Option<u32>,
+        height: Option<u32>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE media_assets
+             SET thumb_path = ?1,
+                 width = COALESCE(?2, width),
+                 height = COALESCE(?3, height)
+             WHERE id = ?4",
+            params![
+                thumb_path,
+                width.map(|v| v as i64),
+                height.map(|v| v as i64),
+                media_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_media_thumb_record(&self, media_id: i64) -> Result<Option<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(Option<String>, String)> = conn
+            .query_row(
+                "SELECT m.thumb_path, COALESCE(d.safety_rating, m.safety_rating)
+                 FROM media_assets m
+                 LEFT JOIN domains d ON d.host = m.domain
+                 WHERE m.id = ?1",
+                params![media_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(tp, rating)| tp.map(|p| (p, rating))))
+    }
+
+    pub fn search_media(
+        &self,
+        media_type: &str,
+        q: Option<&str>,
+        format: Option<&str>,
+        source: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Value> {
+        let mtype = if media_type == "video" { "video" } else { "image" };
+        let clean_fmt = format
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        let clean_src = source
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        let tokens: Vec<String> = q
+            .unwrap_or("")
+            .trim()
+            .to_lowercase()
+            .split_whitespace()
+            .filter(|t| !t.is_empty())
+            .take(8)
+            .map(|s| s.to_string())
+            .collect();
+
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.media_type, m.source_kind, m.domain, m.page_url, m.media_url,
+                    m.poster_url, m.thumb_path, m.alt_text, m.context_text, m.mime_or_ext,
+                    m.width, m.height, m.duration_label,
+                    COALESCE(d.safety_rating, m.safety_rating),
+                    m.content_category, m.discovered_at
+             FROM media_assets m
+             LEFT JOIN domains d ON d.host = m.domain
+             WHERE m.media_type = ?1
+               AND COALESCE(d.safety_rating, m.safety_rating) != 'csam-confirmed'
+             ORDER BY m.discovered_at DESC
+             LIMIT 800",
+        )?;
+
+        let rows = stmt.query_map(params![mtype], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, String>(10)?,
+                r.get::<_, Option<i64>>(11)?,
+                r.get::<_, Option<i64>>(12)?,
+                r.get::<_, Option<String>>(13)?,
+                r.get::<_, String>(14)?,
+                r.get::<_, String>(15)?,
+                r.get::<_, String>(16)?,
+            ))
+        })?;
+
+        let mut format_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut source_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut scored: Vec<(i32, MediaHit)> = Vec::new();
+
+        for row in rows {
+            let (
+                id,
+                mt,
+                sk,
+                domain,
+                page_url,
+                media_url,
+                poster_url,
+                thumb_path,
+                alt_text,
+                context_text,
+                mime_or_ext,
+                width,
+                height,
+                duration_label,
+                raw_rating,
+                content_category,
+                discovered_at,
+            ) = row?;
+
+            let alt_low = alt_text.to_lowercase();
+            let ctx_low = context_text.to_lowercase();
+            let url_low = media_url.to_lowercase();
+            let dom_low = domain.to_lowercase();
+            let cat_low = content_category.to_lowercase();
+            let fmt_low = mime_or_ext.to_lowercase();
+
+            let mut score = 0_i32;
+            if !tokens.is_empty() {
+                let mut all_matched = true;
+                for tok in &tokens {
+                    let mut tok_score = 0_i32;
+                    if alt_low.contains(tok) {
+                        tok_score += 5;
+                    }
+                    if url_low.contains(tok) {
+                        tok_score += 3;
+                    }
+                    if ctx_low.contains(tok) {
+                        tok_score += 2;
+                    }
+                    if dom_low.contains(tok) || cat_low.contains(tok) || fmt_low == *tok {
+                        tok_score += 1;
+                    }
+                    if tok_score == 0 {
+                        all_matched = false;
+                        break;
+                    }
+                    score += tok_score;
+                }
+                if !all_matched {
+                    continue;
+                }
+            }
+
+            if !fmt_low.is_empty() {
+                *format_counts.entry(fmt_low.clone()).or_insert(0) += 1;
+            }
+            *source_counts.entry(sk.to_lowercase()).or_insert(0) += 1;
+
+            if let Some(ref f) = clean_fmt {
+                if &fmt_low != f {
+                    continue;
+                }
+            }
+            if let Some(ref s) = clean_src {
+                if sk.to_lowercase() != *s {
+                    continue;
+                }
+            }
+
+            let thumb_url = if thumb_path.is_some() && should_cache_media_thumb(&raw_rating) {
+                Some(format!("/api/media/thumb/{id}"))
+            } else {
+                None
+            };
+
+            scored.push((
+                score,
+                MediaHit {
+                    id,
+                    media_type: mt,
+                    source_kind: sk,
+                    domain,
+                    page_url,
+                    media_url,
+                    poster_url,
+                    thumb_url,
+                    alt_text: redact(&alt_text),
+                    context_text: redact(&context_text),
+                    mime_or_ext,
+                    width,
+                    height,
+                    duration_label,
+                    safety_rating: public_label(Some(&raw_rating)),
+                    content_category,
+                    discovered_at,
+                },
+            ));
+        }
+
+        if !tokens.is_empty() {
+            scored.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.discovered_at.cmp(&a.1.discovered_at))
+            });
+        }
+
+        let total = scored.len();
+        let results: Vec<MediaHit> = scored
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(_, hit)| hit)
+            .collect();
+
+        Ok(json!({
+            "media_type": mtype,
+            "query": q.unwrap_or(""),
+            "total": total,
+            "count": results.len(),
+            "formats": format_counts,
+            "sources": source_counts,
+            "results": results
+        }))
+    }
+
     pub fn get_telegram_channels(&self) -> Result<Value> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -2082,6 +2438,7 @@ impl Db {
             let mut conn = self.conn.lock().unwrap();
             let tx = conn.transaction()?;
             for host in &hosts_to_delete {
+                tx.execute("DELETE FROM media_assets WHERE domain = ?1", params![host])?;
                 tx.execute("DELETE FROM domains WHERE host = ?1", params![host])?;
             }
             tx.commit()?;
@@ -2393,10 +2750,130 @@ impl Db {
                 )?;
             }
 
+            let ddg_pid: i64 = tx.query_row(
+                "SELECT id FROM pages WHERE url = 'http://ddg7wx34l2k6q9z4a2m5r8x7p3n6v2b4c8d9e1f2g3h4j5k6l7m8n9o.onion/'",
+                [],
+                |r| r.get(0),
+            )?;
+            let proton_pid: i64 = tx.query_row(
+                "SELECT id FROM pages WHERE url = 'http://protonmailrmez3lotccipshtkleegetolb73fuirgj7r4o4vfu7ozyd.onion/login'",
+                [],
+                |r| r.get(0),
+            )?;
+            let propub_pid: i64 = tx.query_row(
+                "SELECT id FROM pages WHERE url = 'http://propublica3r6b45q8n9k2m5v7x1c4z8l3j6h9g2f5d8s1a4q7w2e5r8.onion/'",
+                [],
+                |r| r.get(0),
+            )?;
+            let dread_pid: i64 = tx.query_row(
+                "SELECT id FROM pages WHERE url = 'http://torforumv2x9k4p8m3r7t2w5y8z1c4v6b9n2m5k8j3h6g9f2d5s8a1.onion/d/opsec/pgpkey-guide'",
+                [],
+                |r| r.get(0),
+            )?;
+
+            let demo_media: Vec<(
+                &str,
+                &str,
+                Option<i64>,
+                &str,
+                &str,
+                &str,
+                Option<&str>,
+                &str,
+                &str,
+                &str,
+                Option<i64>,
+                Option<i64>,
+                Option<&str>,
+                &str,
+                &str,
+                String,
+            )> = vec![
+                ("image", "onion", Some(ddg_pid), "ddg7wx34l2k6q9z4a2m5r8x7p3n6v2b4c8d9e1f2g3h4j5k6l7m8n9o.onion", "http://ddg7wx34l2k6q9z4a2m5r8x7p3n6v2b4c8d9e1f2g3h4j5k6l7m8n9o.onion/", "http://ddg7wx34l2k6q9z4a2m5r8x7p3n6v2b4c8d9e1f2g3h4j5k6l7m8n9o.onion/assets/privacy-search-ui.png", None, "DuckDuckGo Onion private search interface screenshot", "Clean search interface with zero tracker headers over Tor.", "png", Some(1280), Some(800), None, "legitimate", "legitimate-mirror", hours_ago(4)),
+                ("image", "onion", Some(proton_pid), "protonmailrmez3lotccipshtkleegetolb73fuirgj7r4o4vfu7ozyd.onion", "http://protonmailrmez3lotccipshtkleegetolb73fuirgj7r4o4vfu7ozyd.onion/login", "http://protonmailrmez3lotccipshtkleegetolb73fuirgj7r4o4vfu7ozyd.onion/static/pgp-fingerprint-card.webp", None, "Proton Mail PGP key fingerprint verification banner", "Official onion portal end-to-end encrypted mail key verification.", "webp", Some(960), Some(600), None, "legitimate", "legitimate-mirror", hours_ago(6)),
+                ("image", "onion", Some(propub_pid), "propublica3r6b45q8n9k2m5v7x1c4z8l3j6h9g2f5d8s1a4q7w2e5r8.onion", "http://propublica3r6b45q8n9k2m5v7x1c4z8l3j6h9g2f5d8s1a4q7w2e5r8.onion/", "http://propublica3r6b45q8n9k2m5v7x1c4z8l3j6h9g2f5d8s1a4q7w2e5r8.onion/media/tor-newsroom-arch.jpg", None, "Investigative journalism SecureDrop architecture diagram", "Public-interest newsroom mirror explaining encrypted source submission.", "jpg", Some(1200), Some(750), None, "legitimate", "legitimate-mirror", hours_ago(12)),
+                ("image", "onion", Some(dread_pid), "torforumv2x9k4p8m3r7t2w5y8z1c4v6b9n2m5k8j3h6g9f2d5s8a1.onion", "http://torforumv2x9k4p8m3r7t2w5y8z1c4v6b9n2m5k8j3h6g9f2d5s8a1.onion/d/opsec/pgpkey-guide", "http://torforumv2x9k4p8m3r7t2w5y8z1c4v6b9n2m5k8j3h6g9f2d5s8a1.onion/uploads/tor-circuit-hardening.png", None, "Tor circuit isolation and Tails OpSec topology chart", "Community forum guide on guard relays, stream isolation, and PGP signing.", "png", Some(1024), Some(640), None, "forum", "forum", hours_ago(8)),
+                ("image", "telegram", None, "ransomwatch_feed", "https://t.me/ransomwatch_feed/4182", "https://t.me/s/ransomwatch_feed/4182/photo_mirror_topology.jpg", None, "LockBit disclosure mirror infrastructure timeline graphic", "Telegram OSINT feed snapshot comparing active onion mirror endpoints.", "jpg", Some(800), Some(500), None, "unrated", "ransomware", hours_ago(2)),
+                ("image", "telegram", None, "cve_chatter_ops", "https://t.me/cve_chatter_ops/882", "https://t.me/s/cve_chatter_ops/882/vpn_exploit_diagram.png", None, "CVE-2026-21904 SSL VPN pre-auth request flow diagram", "Technical advisory chart posted in threat intelligence channel.", "png", Some(900), Some(560), None, "unrated", "hacking-services", hours_ago(10)),
+                ("image", "onion", Some(nexus_pid), "nexusmkt7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f.onion", "http://nexusmkt7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f.onion/listings/monero-escrow", "http://nexusmkt7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f.onion/img/xmr-multisig-flow.png", None, "Monero 2-of-3 multisig escrow verification screenshot", "Suspicious marketplace listing graphic — thumbnail withheld from local cache.", "png", Some(800), Some(500), None, "illicit-marketplace", "marketplace", hours_ago(7)),
+                ("image", "onion", Some(exp_pid), "exploitbay8z1x3c5v7b9n2m4k6j8h1g3f5d7s9a2q4w6e8r1t3y5u7.onion", "http://exploitbay8z1x3c5v7b9n2m4k6j8h1g3f5d7s9a2q4w6e8r1t3y5u7.onion/threads/cve-2026-21904", "http://exploitbay8z1x3c5v7b9n2m4k6j8h1g3f5d7s9a2q4w6e8r1t3y5u7.onion/attachments/poc-shell.gif", None, "RCE terminal PoC capture animation", "Dangerous broker attachment — thumbnail not cached on server.", "gif", Some(640), Some(400), None, "hacking-services-risk", "hacking-services", hours_ago(9)),
+                ("video", "onion", Some(propub_pid), "propublica3r6b45q8n9k2m5v7x1c4z8l3j6h9g2f5d8s1a4q7w2e5r8.onion", "http://propublica3r6b45q8n9k2m5v7x1c4z8l3j6h9g2f5d8s1a4q7w2e5r8.onion/", "http://propublica3r6b45q8n9k2m5v7x1c4z8l3j6h9g2f5d8s1a4q7w2e5r8.onion/media/securedrop-source-guide.mp4", Some("http://propublica3r6b45q8n9k2m5v7x1c4z8l3j6h9g2f5d8s1a4q7w2e5r8.onion/media/securedrop-poster.png"), "How to verify onion signatures and submit documents over Tor", "Step-by-step SecureDrop walkthrough hosted on verified newsroom onion.", "mp4", Some(1280), Some(720), Some("04:18"), "legitimate", "legitimate-mirror", hours_ago(11)),
+                ("video", "onion", Some(dread_pid), "torforumv2x9k4p8m3r7t2w5y8z1c4v6b9n2m5k8j3h6g9f2d5s8a1.onion", "http://torforumv2x9k4p8m3r7t2w5y8z1c4v6b9n2m5k8j3h6g9f2d5s8a1.onion/d/opsec/pgpkey-guide", "http://torforumv2x9k4p8m3r7t2w5y8z1c4v6b9n2m5k8j3h6g9f2d5s8a1.onion/videos/tails-pgp-setup.webm", Some("http://torforumv2x9k4p8m3r7t2w5y8z1c4v6b9n2m5k8j3h6g9f2d5s8a1.onion/thumbs/tails-pgp.png"), "Tails OS & Kleopatra PGP key signing tutorial", "Community video guide covering offline master key backup.", "webm", Some(1280), Some(720), Some("07:42"), "forum", "forum", hours_ago(5)),
+                ("video", "telegram", None, "cve_chatter_ops", "https://t.me/cve_chatter_ops/882", "https://t.me/s/cve_chatter_ops/882/vpn_telemetry_clip.mp4", Some("https://t.me/s/cve_chatter_ops/882/vpn_telemetry_poster.jpg"), "Edge VPN appliance honeypot scan telemetry replay", "Short packet-capture replay showing automated CVE-2026-21904 probes.", "mp4", Some(854), Some(480), Some("01:09"), "unrated", "hacking-services", hours_ago(3)),
+                ("video", "onion", Some(exp_pid), "exploitbay8z1x3c5v7b9n2m4k6j8h1g3f5d7s9a2q4w6e8r1t3y5u7.onion", "http://exploitbay8z1x3c5v7b9n2m4k6j8h1g3f5d7s9a2q4w6e8r1t3y5u7.onion/threads/cve-2026-21904", "http://exploitbay8z1x3c5v7b9n2m4k6j8h1g3f5d7s9a2q4w6e8r1t3y5u7.onion/demos/appliance-bypass-demo.mkv", None, "Vendor appliance lab exploit demonstration recording", "Dangerous listing video link — poster not cached on server.", "mkv", None, None, Some("02:35"), "hacking-services-risk", "hacking-services", hours_ago(14)),
+            ];
+
+            for (
+                mtype,
+                skind,
+                pid,
+                dom,
+                purl,
+                murl,
+                poster,
+                alt,
+                ctx,
+                ext,
+                w,
+                h,
+                dur,
+                rating,
+                cat,
+                disc,
+            ) in demo_media
+            {
+                tx.execute(
+                    "INSERT OR IGNORE INTO media_assets
+                     (media_type, source_kind, page_id, domain, page_url, media_url, poster_url, alt_text, context_text, mime_or_ext, width, height, duration_label, safety_rating, content_category, discovered_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    params![mtype, skind, pid, dom, purl, murl, poster, alt, ctx, ext, w, h, dur, rating, cat, disc],
+                )?;
+            }
+
             tx.commit()?;
         }
 
         self.rebuild_tantivy_from_db(tantivy)?;
+        Ok(())
+    }
+
+    pub fn seed_demo_media_thumbs(&self, data_dir: &Path) -> Result<()> {
+        let rows: Vec<(i64, String, String)> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT id, media_type, safety_rating
+                 FROM media_assets
+                 WHERE thumb_path IS NULL",
+            )?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        let palette: [[u8; 3]; 4] = [
+            [51, 99, 95],   // teal
+            [181, 88, 30],  // amber/rust
+            [61, 122, 78],  // sage green
+            [79, 131, 214], // slate blue
+        ];
+
+        for (idx, (id, media_type, rating)) in rows.into_iter().enumerate() {
+            if !should_cache_media_thumb(&rating) {
+                continue;
+            }
+            let dest = media_thumb_path(data_dir, id);
+            if !dest.exists() {
+                let accent = palette[idx % palette.len()];
+                let _ = generate_demo_thumb_png(&dest, accent, media_type == "video")?;
+            }
+            let rel = format!("media-thumbs/{id}.png");
+            self.update_media_thumb(id, &rel, None, None)?;
+        }
         Ok(())
     }
 }
@@ -2763,5 +3240,54 @@ mod tests {
             v["magnet"].as_str().unwrap(),
             "magnet:?xt=urn:btih:123456"
         );
+    }
+
+    #[test]
+    fn test_media_search_filters_and_excludes_csam_thumbs() {
+        let db = Db::open_in_memory().unwrap();
+        let tantivy = TantivyStore::open_in_ram().unwrap();
+        db.seed_demo(&tantivy).unwrap();
+
+        let imgs = db
+            .search_media("image", None, None, None, 30, 0)
+            .unwrap();
+        assert!(imgs["total"].as_u64().unwrap() >= 6);
+
+        let pngs = db
+            .search_media("image", Some("PGP"), Some("webp"), None, 30, 0)
+            .unwrap();
+        assert_eq!(pngs["total"].as_u64().unwrap(), 1);
+
+        let vids = db
+            .search_media("video", Some("SecureDrop"), None, None, 30, 0)
+            .unwrap();
+        assert_eq!(vids["total"].as_u64().unwrap(), 1);
+        assert_eq!(
+            vids["results"][0]["duration_label"].as_str().unwrap(),
+            "04:18"
+        );
+
+        let inserted = db
+            .upsert_media_assets(&[UpsertMediaInput {
+                media_type: "image".to_string(),
+                source_kind: "onion".to_string(),
+                page_id: None,
+                domain: "csamxample9z9x9c9v9b9n9m9k9j9h9g9f9d9s9a9q9w9e9r9t9ab.onion".to_string(),
+                page_url: "http://csamxample9z9x9c9v9b9n9m9k9j9h9g9f9d9s9a9q9w9e9r9t9ab.onion/".to_string(),
+                media_url: "http://csamxample9z9x9c9v9b9n9m9k9j9h9g9f9d9s9a9q9w9e9r9t9ab.onion/bad.png".to_string(),
+                poster_url: None,
+                alt_text: "csam-marker-excluded".to_string(),
+                context_text: "".to_string(),
+                mime_or_ext: "png".to_string(),
+                duration_label: None,
+                safety_rating: "csam-confirmed".to_string(),
+                content_category: "csam".to_string(),
+            }])
+            .unwrap();
+        assert!(inserted.is_empty());
+        let hidden = db
+            .search_media("image", Some("csam-marker-excluded"), None, None, 30, 0)
+            .unwrap();
+        assert_eq!(hidden["total"].as_u64().unwrap(), 0);
     }
 }

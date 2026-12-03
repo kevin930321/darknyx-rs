@@ -1,11 +1,14 @@
 use crate::config::Config;
 use crate::crawler::extractor::extract_page;
 use crate::crawler::tor::TorClient;
-use crate::db::{Db, UpsertPageInput};
+use crate::db::{Db, UpsertMediaInput, UpsertPageInput};
 use crate::search::tantivy_store::TantivyStore;
+use crate::tools::thumb::{
+    media_thumb_path, save_thumbnail_from_base64, save_thumbnail_from_bytes,
+};
 use anyhow::Result;
 use std::collections::{HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
@@ -106,6 +109,7 @@ pub async fn crawl_domains_list(
         let permit = semaphore.clone().acquire_owned().await?;
         let tor_c = tor.clone();
         let db_c = db.clone();
+        let data_dir_c: PathBuf = config.data_dir.clone();
         let claims_for_host: Vec<(i64, String)> = pending_claims
             .iter()
             .filter(|c| c.host == host)
@@ -114,7 +118,15 @@ pub async fn crawl_domains_list(
 
         handles.push(tokio::spawn(async move {
             let _permit = permit;
-            crawl_single_domain(&tor_c, &db_c, &host, max_pages, &claims_for_host).await
+            crawl_single_domain(
+                &tor_c,
+                &db_c,
+                &data_dir_c,
+                &host,
+                max_pages,
+                &claims_for_host,
+            )
+            .await
         }));
     }
 
@@ -145,6 +157,7 @@ pub async fn crawl_domains_list(
 async fn crawl_single_domain(
     tor: &TorClient,
     db: &Db,
+    data_dir: &Path,
     host: &str,
     max_pages: usize,
     pending_claims: &[(i64, String)],
@@ -190,8 +203,12 @@ async fn crawl_single_domain(
             }
         }
 
+        let page_safety = extracted.safety_rating.clone();
+        let page_cat = extracted.content_category.clone();
+        let page_media = extracted.media;
+
         if let Ok(doc) = db.upsert_crawled_page(UpsertPageInput {
-            url,
+            url: url.clone(),
             domain: host.to_string(),
             title: extracted.title,
             body_text: extracted.body_text,
@@ -206,6 +223,54 @@ async fn crawl_single_domain(
             prices: extracted.prices,
             discovery_status: "verified".to_string(),
         }) {
+            if !page_media.is_empty() {
+                let media_inputs: Vec<UpsertMediaInput> = page_media
+                    .into_iter()
+                    .map(|m| UpsertMediaInput {
+                        media_type: m.media_type,
+                        source_kind: "onion".to_string(),
+                        page_id: Some(doc.page_id as i64),
+                        domain: host.to_string(),
+                        page_url: url.clone(),
+                        media_url: m.media_url,
+                        poster_url: m.poster_url,
+                        alt_text: m.alt_text,
+                        context_text: m.context_text,
+                        mime_or_ext: m.mime_or_ext,
+                        duration_label: m.duration_label,
+                        safety_rating: page_safety.clone(),
+                        content_category: page_cat.clone(),
+                    })
+                    .collect();
+
+                if let Ok(needs_thumb) = db.upsert_media_assets(&media_inputs) {
+                    for (media_id, media_type, media_url, poster_url) in
+                        needs_thumb.into_iter().take(6)
+                    {
+                        let target_url = if media_type == "video" {
+                            poster_url
+                        } else {
+                            Some(media_url)
+                        };
+                        let Some(fetch_url) = target_url else {
+                            continue;
+                        };
+                        let dest = media_thumb_path(data_dir, media_id);
+                        let saved = if fetch_url.starts_with("data:image/") {
+                            save_thumbnail_from_base64(&fetch_url, &dest, 400).ok()
+                        } else if let Ok(bytes) = tor.fetch_bytes(&fetch_url, 4 * 1024 * 1024).await
+                        {
+                            save_thumbnail_from_bytes(&bytes, &dest, 400).ok()
+                        } else {
+                            None
+                        };
+                        if let Some((w, h)) = saved {
+                            let rel = format!("media-thumbs/{media_id}.png");
+                            let _ = db.update_media_thumb(media_id, &rel, Some(w), Some(h));
+                        }
+                    }
+                }
+            }
             indexed.push(doc);
         }
     }

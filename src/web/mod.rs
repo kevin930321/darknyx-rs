@@ -10,6 +10,7 @@ use crate::safety::classifier::{classify_scam_text, extract_urls};
 use crate::search::tantivy_store::TantivyStore;
 use crate::tools::exif::scrub_image_metadata;
 use crate::tools::qr::decode_qr_from_image;
+use crate::tools::thumb::{media_thumb_path, should_cache_media_thumb};
 use crate::tools::url_check::check_url_safety;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -75,6 +76,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/stats", get(stats))
         .route("/search", get(search))
+        .route("/media/search", get(media_search))
+        .route("/media/thumb/:id", get(media_thumb))
         .route("/clusters", get(clusters))
         .route("/entities/search", get(entities_search))
         .route("/cves/recent", get(cves_recent))
@@ -179,6 +182,84 @@ async fn search(
         Ok(v) => Json(v).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
     }
+}
+
+#[derive(Deserialize)]
+struct MediaSearchParams {
+    #[serde(rename = "type")]
+    media_type: Option<String>,
+    q: Option<String>,
+    format: Option<String>,
+    source: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn media_search(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(params): Query<MediaSearchParams>,
+) -> Response {
+    let ip = client_ip(&headers);
+    if !state.limiter.allow_minute(&ip) || !state.limiter.allow_daily_search(&ip) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "detail": "Daily search limit reached. Try again tomorrow." })),
+        )
+            .into_response();
+    }
+
+    let mtype = match params.media_type.as_deref() {
+        Some("video") => "video",
+        _ => "image",
+    };
+    let q_clipped = params
+        .q
+        .as_deref()
+        .map(|s| s.chars().take(200).collect::<String>());
+    let format = params.format.as_deref().filter(|s| !s.is_empty());
+    let source = params.source.as_deref().filter(|s| !s.is_empty());
+    let limit = params.limit.unwrap_or(24).clamp(1, 60);
+    let offset = params.offset.unwrap_or(0).min(2000);
+
+    match state
+        .db
+        .search_media(mtype, q_clipped.as_deref(), format, source, limit, offset)
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn media_thumb(State(state): State<AppState>, Path(raw): Path<String>) -> Response {
+    let clean = raw.strip_suffix(".png").unwrap_or(&raw);
+    let Ok(media_id) = clean.parse::<i64>() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if media_id <= 0 {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Ok(Some((_rel_path, rating))) = state.db.get_media_thumb_record(media_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if rating == "csam-confirmed" || !should_cache_media_thumb(&rating) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let path = media_thumb_path(&state.config.data_dir, media_id);
+    let Ok(bytes) = tokio::fs::read(&path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=3600"),
+    );
+    (StatusCode::OK, headers, bytes).into_response()
 }
 
 #[derive(Deserialize)]
