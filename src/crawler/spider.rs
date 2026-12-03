@@ -11,29 +11,60 @@ use tokio::sync::Semaphore;
 use tracing::{info, warn};
 use url::Url;
 
-pub fn import_seeds_file(db: &Db, path: &Path) -> Result<usize> {
-    let content = std::fs::read_to_string(path)?;
-    let mut imported = 0_usize;
+#[derive(Debug, Clone)]
+pub struct ImportSeedsStats {
+    pub hosts: Vec<String>,
+    pub skipped: usize,
+}
+
+pub fn parse_seed_host(raw_line: &str) -> Option<String> {
+    let line = raw_line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let normalized = if line.contains("://") {
+        Url::parse(line)
+            .ok()
+            .and_then(|u| u.host_str().map(|s| s.to_lowercase()))
+    } else {
+        let host_part = line.split('/').next().unwrap_or(line).trim();
+        let host_only = host_part.split(':').next().unwrap_or(host_part).trim();
+        if host_only.is_empty() {
+            None
+        } else {
+            Some(host_only.to_lowercase())
+        }
+    };
+    normalized.filter(|host| host.ends_with(".onion") && host.len() > 10)
+}
+
+pub fn import_seeds_text(db: &Db, content: &str) -> Result<ImportSeedsStats> {
+    let mut seen = HashSet::new();
+    let mut hosts = Vec::new();
+    let mut skipped = 0_usize;
+
     for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let normalized = if line.contains("://") {
-            Url::parse(line)
-                .ok()
-                .and_then(|u| u.host_str().map(|s| s.to_lowercase()))
-        } else {
-            Some(line.trim_end_matches('/').to_lowercase())
-        };
-        if let Some(host) = normalized {
-            if host.ends_with(".onion") && host.len() > 10 {
+        if let Some(host) = parse_seed_host(trimmed) {
+            if seen.insert(host.clone()) {
                 db.register_seed_domain(&host)?;
-                imported += 1;
+                hosts.push(host);
             }
+        } else {
+            skipped += 1;
         }
     }
-    Ok(imported)
+
+    Ok(ImportSeedsStats { hosts, skipped })
+}
+
+pub fn import_seeds_file(db: &Db, path: &Path) -> Result<usize> {
+    let content = std::fs::read_to_string(path)?;
+    let stats = import_seeds_text(db, &content)?;
+    Ok(stats.hosts.len())
 }
 
 pub async fn run_crawl_cycle(
@@ -42,16 +73,26 @@ pub async fn run_crawl_cycle(
     tantivy: &TantivyStore,
     max_domains: Option<usize>,
 ) -> Result<usize> {
+    let mut domains = db.list_known_domains()?;
+    if let Some(limit) = max_domains {
+        domains.truncate(limit);
+    }
+    crawl_domains_list(config, db, tantivy, domains, true).await
+}
+
+pub async fn crawl_domains_list(
+    config: &Config,
+    db: &Db,
+    tantivy: &TantivyStore,
+    domains: Vec<String>,
+    run_purge: bool,
+) -> Result<usize> {
     let tor = TorClient::new(config.tor_proxy.as_deref(), config.crawl_request_timeout_secs)?;
     if !tor.is_configured() {
         warn!("TOR_PROXY not set — skipping live .onion crawl cycle");
         return Ok(0);
     }
 
-    let mut domains = db.list_known_domains()?;
-    if let Some(limit) = max_domains {
-        domains.truncate(limit);
-    }
     if domains.is_empty() {
         return Ok(0);
     }
@@ -88,12 +129,14 @@ pub async fn run_crawl_cycle(
     if !indexed_docs.is_empty() {
         tantivy.upsert_batch(&indexed_docs)?;
     }
-    let purged = db.purge_dead_domains(tantivy, config.dead_domain_purge_days)?;
-    if purged > 0 {
-        info!(
-            "Purged {purged} dead domain(s) offline for more than {} days",
-            config.dead_domain_purge_days
-        );
+    if run_purge {
+        let purged = db.purge_dead_domains(tantivy, config.dead_domain_purge_days)?;
+        if purged > 0 {
+            info!(
+                "Purged {purged} dead domain(s) offline for more than {} days",
+                config.dead_domain_purge_days
+            );
+        }
     }
     info!("Crawl cycle completed: {count} pages indexed");
     Ok(count)
@@ -171,4 +214,33 @@ async fn crawl_single_domain(
         let _ = db.mark_domain_up_status(host, false);
     }
     Ok(indexed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_seed_host_handles_urls_bare_hosts_and_rejects_non_onion() {
+        assert_eq!(
+            parse_seed_host("https://ExampleHost123456.ONION/path?q=1"),
+            Some("examplehost123456.onion".to_string())
+        );
+        assert_eq!(
+            parse_seed_host("examplehost123456.onion:8080/foo"),
+            Some("examplehost123456.onion".to_string())
+        );
+        assert_eq!(parse_seed_host("# comment.onion"), None);
+        assert_eq!(parse_seed_host("https://example.com"), None);
+        assert_eq!(parse_seed_host("abc.onion"), None);
+    }
+
+    #[test]
+    fn import_seeds_text_deduplicates_and_counts_skipped() {
+        let db = Db::open_in_memory().unwrap();
+        let input = "\n# header\nhttps://validhost123456.onion/a\nvalidhost123456.onion\nhttps://not-onion.org\nanothervalid7890.onion/\n";
+        let stats = import_seeds_text(&db, input).unwrap();
+        assert_eq!(stats.hosts.len(), 2);
+        assert_eq!(stats.skipped, 1);
+    }
 }

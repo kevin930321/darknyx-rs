@@ -1,6 +1,7 @@
 pub mod rate_limit;
 
 use crate::config::Config;
+use crate::crawler::spider::{crawl_domains_list, import_seeds_text};
 use crate::db::Db;
 use crate::intel::ransomlook::get_ransomware_group_info;
 use crate::safety::classifier::{classify_scam_text, extract_urls};
@@ -95,6 +96,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/reports", post(report_create))
         .route("/admin/reports", get(admin_reports))
         .route("/admin/reports/:id/resolve", post(admin_resolve_report))
+        .route("/admin/seeds", post(admin_import_seeds))
         .route("/verify/claim", post(verify_claim))
         .route("/verify/status/:host", get(verify_status))
         .layer(DefaultBodyLimit::max(12 * 1024 * 1024));
@@ -573,6 +575,66 @@ async fn admin_resolve_report(
         Ok(v) => Json(v).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
     }
+}
+
+#[derive(Deserialize)]
+struct AdminSeedsBody {
+    seeds: Option<String>,
+    crawl_now: Option<bool>,
+}
+
+async fn admin_import_seeds(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<AdminSeedsBody>,
+) -> Response {
+    if let Err(err_resp) = check_admin(&headers, &state.config.admin_token) {
+        return err_resp.into_response();
+    }
+    let raw_seeds = body.seeds.unwrap_or_default();
+    if raw_seeds.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "provide at least one .onion URL or hostname" })),
+        )
+            .into_response();
+    }
+
+    let stats = match import_seeds_text(&state.db, &raw_seeds) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+
+    let tor_configured = state.config.tor_proxy.is_some();
+    let crawl_now = body.crawl_now.unwrap_or(false);
+    let mut crawl_started = false;
+
+    if crawl_now && tor_configured && !stats.hosts.is_empty() {
+        let cfg = state.config.clone();
+        let db = state.db.clone();
+        let tantivy = state.tantivy.clone();
+        let hosts = stats.hosts.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crawl_domains_list(&cfg, &db, &tantivy, hosts, false).await {
+                tracing::warn!("Admin seed import crawl failed: {e}");
+            }
+        });
+        crawl_started = true;
+    }
+
+    Json(json!({
+        "imported": stats.hosts.len(),
+        "skipped": stats.skipped,
+        "crawl_started": crawl_started,
+        "tor_configured": tor_configured
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]

@@ -244,7 +244,7 @@
   .tool-desc{ color:var(--ink-soft); font-size:0.88rem; margin:0 0 0.9rem; max-width:60ch; }
   .tool-card-head .tool-desc{ margin:0; }
   .tool-row{ display:flex; gap:0.6rem; flex-wrap:wrap; }
-  .tool-row input[type="email"], .tool-row input[type="text"]{ flex:1; min-width:200px; font:inherit; padding:0.6rem 0.8rem; border-radius:8px; border:1px solid var(--line-strong); background:var(--paper); color:var(--ink); }
+  .tool-row input[type="email"], .tool-row input[type="text"], .tool-row input[type="password"]{ flex:1; min-width:200px; font:inherit; padding:0.6rem 0.8rem; border-radius:8px; border:1px solid var(--line-strong); background:var(--paper); color:var(--ink); }
   .tool-row textarea{ flex:1; min-width:200px; font:inherit; font-size:0.9rem; padding:0.6rem 0.8rem; border-radius:8px; border:1px solid var(--line-strong); background:var(--paper); color:var(--ink); resize:vertical; }
   .tool-row input[type="file"]{ flex:1; min-width:200px; font:inherit; font-size:0.85rem; color:var(--ink-soft); }
   .tool-row button, #tor-check-btn{ font:inherit; font-weight:600; padding:0.6rem 1.1rem; border-radius:8px; border:none; background:var(--accent); color:#fff9f4; cursor:pointer; white-space:nowrap; }
@@ -668,6 +668,36 @@
             <div class="tool-result" id="verify-result"></div>
           </div>
 
+        </div>
+
+        <div class="tools-group" style="margin-top:2.4rem">
+          <div class="tools-group-head">
+            <h2>Operator seed import</h2>
+            <span>Requires ADMIN_TOKEN from .env</span>
+          </div>
+          <div class="tools-grid">
+            <div class="tool-card featured">
+              <div class="tool-card-head">
+                <div class="tool-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg></div>
+                <div class="tool-card-head-text"><h3>Import .onion seeds</h3><p class="tool-desc">Paste .onion URLs or hostnames (one per line, # comments ignored), or load a .txt file. Authenticated against your server's ADMIN_TOKEN.</p></div>
+              </div>
+              <div class="tool-row">
+                <input type="password" id="seed-admin-token" placeholder="ADMIN_TOKEN" autocomplete="off">
+                <input type="file" id="seed-file" accept=".txt,.csv,text/plain" aria-label="Load .onion seed list file">
+              </div>
+              <div class="tool-row" style="margin-top:0.6rem">
+                <textarea id="seed-lines" rows="5" placeholder="http://example...56chars.onion/&#10;another...56chars.onion"></textarea>
+              </div>
+              <div class="tool-row" style="margin-top:0.6rem; align-items:center; justify-content:space-between">
+                <label style="display:flex; align-items:center; gap:0.45rem; font-size:0.86rem; color:var(--ink-soft); cursor:pointer">
+                  <input type="checkbox" id="seed-crawl-now" checked>
+                  <span>Start background crawl for imported seeds right away</span>
+                </label>
+                <button type="button" id="seed-import-btn">Import seeds</button>
+              </div>
+              <div class="tool-result" id="seed-import-result"></div>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -1516,6 +1546,65 @@
       resultEl.innerHTML = '<div class="tool-note good">' + escapeHtml(data.instructions) + '</div>';
     }).catch(function(){
       resultEl.innerHTML = '<div class="tool-note neutral">Could not start verification. Try again shortly.</div>';
+    });
+  });
+
+  var seedFileEl = document.getElementById("seed-file");
+  if (seedFileEl){
+    seedFileEl.addEventListener("change", function(){
+      var file = seedFileEl.files && seedFileEl.files[0];
+      var resultEl = document.getElementById("seed-import-result");
+      if (!file) return;
+      var reader = new FileReader();
+      reader.onload = function(){
+        var txt = String(reader.result || "");
+        document.getElementById("seed-lines").value = txt;
+        var count = txt.split(/\r?\n/).filter(function(l){ l = l.trim(); return l && l.charAt(0) !== "#"; }).length;
+        resultEl.innerHTML = '<div class="tool-note neutral">Loaded ' + count + ' line(s) from ' + escapeHtml(file.name) + '. Enter ADMIN_TOKEN and click Import seeds.</div>';
+      };
+      reader.readAsText(file);
+    });
+  }
+
+  document.getElementById("seed-import-btn").addEventListener("click", function(){
+    var token = document.getElementById("seed-admin-token").value.trim();
+    var seeds = document.getElementById("seed-lines").value;
+    var crawlNow = document.getElementById("seed-crawl-now").checked;
+    var resultEl = document.getElementById("seed-import-result");
+    if (!token){
+      resultEl.innerHTML = '<div class="tool-note neutral">Enter your ADMIN_TOKEN first.</div>';
+      return;
+    }
+    if (!seeds.trim()){
+      resultEl.innerHTML = '<div class="tool-note neutral">Paste at least one .onion URL or hostname, or choose a file.</div>';
+      return;
+    }
+    resultEl.innerHTML = '<div class="tool-note neutral">Importing…</div>';
+    fetch(API + "/admin/seeds", {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "x-admin-token": token},
+      body: JSON.stringify({seeds: seeds, crawl_now: crawlNow})
+    }).then(function(r){
+      return r.json().then(function(data){ return {ok: r.ok, status: r.status, data: data}; });
+    }).then(function(res){
+      if (!res.ok){
+        var msg = (res.data && (res.data.detail || res.data.error)) || ("Request failed (" + res.status + ")");
+        resultEl.innerHTML = '<div class="tool-note bad">' + escapeHtml(msg) + '</div>';
+        return;
+      }
+      var d = res.data;
+      var note = "Imported " + d.imported + " unique .onion domain(s)";
+      if (d.skipped > 0) note += " (skipped " + d.skipped + " invalid/non-onion line(s))";
+      note += ".";
+      if (d.crawl_started){
+        note += " Background crawl started for these seeds.";
+      } else if (crawlNow && !d.tor_configured && d.imported > 0){
+        note += " TOR_PROXY is not configured on the server, so live crawl was skipped.";
+      }
+      resultEl.innerHTML = '<div class="tool-note good">' + escapeHtml(note) + '</div>';
+      loadStats();
+    }).catch(function(){
+      resultEl.innerHTML = '<div class="tool-note bad">Import request failed. Try again shortly.</div>';
     });
   });
 
