@@ -25,6 +25,8 @@ static STRICT_EMAIL_RE: Lazy<Regex> = Lazy::new(|| {
 });
 static CLONE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(?:^|\s)clone:(\S*)").unwrap());
 static CLONE_CODE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[0-9a-f]{16}$").unwrap());
+static ONION_HOST_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)(?:https?://)?[a-z0-9]{16,64}\.onion").unwrap());
 
 #[derive(Clone)]
 pub struct Db {
@@ -250,6 +252,8 @@ struct RawPageRow {
     url: String,
     domain: String,
     title: String,
+    body_head: String,
+    dup_group: Option<String>,
     content_category: String,
     language: String,
     published_at: String,
@@ -272,6 +276,57 @@ fn is_homepage_url(url: &str, domain: &str) -> bool {
         || u.eq_ignore_ascii_case(&format!("https://{d}"))
 }
 
+fn normalize_mirror_text(text: &str) -> String {
+    let lower = text.to_lowercase();
+    let masked = ONION_HOST_RE.replace_all(&lower, " onionhost ");
+    masked.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn build_token_hashes(norm_text: &str) -> Vec<u64> {
+    let mut hashes: Vec<u64> = norm_text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.len() >= 2 && *t != "onionhost")
+        .take(200)
+        .map(|t| {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for &b in t.as_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h
+        })
+        .collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    hashes
+}
+
+fn sorted_u64_jaccard(a: &[u64], b: &[u64]) -> f32 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let mut i = 0;
+    let mut j = 0;
+    let mut inter = 0usize;
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                inter += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    let union = a.len() + b.len() - inter;
+    if union == 0 {
+        0.0
+    } else {
+        inter as f32 / union as f32
+    }
+}
+
 fn finalize_search_hits(loaded: Vec<RawPageRow>, dedup_mirrors: bool) -> Vec<SearchHit> {
     if dedup_mirrors && loaded.len() > 1 {
         let n = loaded.len();
@@ -283,26 +338,155 @@ fn finalize_search_hits(loaded: Vec<RawPageRow>, dedup_mirrors: bool) -> Vec<Sea
             }
             x
         }
-        for i in 0..n {
-            for j in (i + 1)..n {
-                if loaded[i].domain == loaded[j].domain {
+        fn union_keep_lower(p: &mut [usize], a: usize, b: usize) {
+            let ra = find(p, a);
+            let rb = find(p, b);
+            if ra != rb {
+                if ra < rb {
+                    p[rb] = ra;
+                } else {
+                    p[ra] = rb;
+                }
+            }
+        }
+
+        let norm_titles: Vec<String> = loaded
+            .iter()
+            .map(|r| normalize_mirror_text(&r.title))
+            .collect();
+        let body_sigs: Vec<String> = loaded
+            .iter()
+            .map(|r| {
+                let nb = normalize_mirror_text(&r.body_head);
+                nb.chars().take(240).collect()
+            })
+            .collect();
+        let token_sets: Vec<Vec<u64>> = loaded
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let combined = format!("{} {}", norm_titles[i], normalize_mirror_text(&r.body_head));
+                build_token_hashes(&combined)
+            })
+            .collect();
+
+        // Pass 1a: Exact normalized (title, body prefix) signature (O(N))
+        {
+            let mut exact_sig: HashMap<(&str, &str), usize> = HashMap::new();
+            for i in 0..n {
+                let title_key = if norm_titles[i].contains("onionhost") {
+                    ""
+                } else {
+                    norm_titles[i].as_str()
+                };
+                let body_key = body_sigs[i].as_str();
+                if title_key.chars().count() < 4 && body_key.chars().count() < 16 {
                     continue;
                 }
-                if let (Some(ref ea), Some(ref eb)) =
-                    (&loaded[i].embedding, &loaded[j].embedding)
-                {
-                    if cosine_similarity(ea, eb) >= 0.97 {
-                        let ra = find(&mut parent, i);
-                        let rb = find(&mut parent, j);
-                        if ra != rb {
-                            // Keep lowest index (highest rank) as canonical root
-                            if ra < rb {
-                                parent[rb] = ra;
-                            } else {
-                                parent[ra] = rb;
-                            }
+                if let Some(&prev) = exact_sig.get(&(title_key, body_key)) {
+                    if loaded[prev].domain != loaded[i].domain {
+                        union_keep_lower(&mut parent, prev, i);
+                    }
+                } else {
+                    exact_sig.insert((title_key, body_key), i);
+                }
+            }
+        }
+
+        // Pass 1b: Exact dup_group buckets (requires matching title or strong content similarity)
+        {
+            let mut dup_buckets: HashMap<&str, Vec<usize>> = HashMap::new();
+            for (i, row) in loaded.iter().enumerate() {
+                if let Some(ref dg) = row.dup_group {
+                    if !dg.is_empty() {
+                        dup_buckets.entry(dg.as_str()).or_default().push(i);
+                    }
+                }
+            }
+            for bucket in dup_buckets.values() {
+                if bucket.len() < 2 {
+                    continue;
+                }
+                for ii in 0..bucket.len() {
+                    let a = bucket[ii];
+                    for &b in &bucket[(ii + 1)..] {
+                        if loaded[a].domain == loaded[b].domain || find(&mut parent, a) == find(&mut parent, b) {
+                            continue;
+                        }
+                        let emb_ok = match (&loaded[a].embedding, &loaded[b].embedding) {
+                            (Some(ea), Some(eb)) => cosine_similarity(ea, eb) >= 0.65,
+                            _ => false,
+                        };
+                        let tok_ok = token_sets[a].len() >= 5
+                            && token_sets[b].len() >= 5
+                            && sorted_u64_jaccard(&token_sets[a], &token_sets[b]) >= 0.65;
+                        let title_ok = !norm_titles[a].is_empty()
+                            && !norm_titles[a].contains("onionhost")
+                            && norm_titles[a] == norm_titles[b];
+                        if title_ok || emb_ok || tok_ok {
+                            union_keep_lower(&mut parent, a, b);
                         }
                     }
+                }
+            }
+        }
+
+        // Pass 1c: Same meaningful normalized title buckets
+        {
+            let mut title_buckets: HashMap<&str, Vec<usize>> = HashMap::new();
+            for i in 0..n {
+                let t = norm_titles[i].as_str();
+                if !t.contains("onionhost") && t.chars().count() >= 8 {
+                    title_buckets.entry(t).or_default().push(i);
+                }
+            }
+            for bucket in title_buckets.values() {
+                if bucket.len() < 2 {
+                    continue;
+                }
+                for ii in 0..bucket.len() {
+                    let a = bucket[ii];
+                    if find(&mut parent, a) != a && ii > 0 {
+                        continue;
+                    }
+                    for &b in &bucket[(ii + 1)..] {
+                        if loaded[a].domain == loaded[b].domain || find(&mut parent, a) == find(&mut parent, b) {
+                            continue;
+                        }
+                        let emb_ok = match (&loaded[a].embedding, &loaded[b].embedding) {
+                            (Some(ea), Some(eb)) => cosine_similarity(ea, eb) >= 0.72,
+                            _ => false,
+                        };
+                        let tok_ok = token_sets[a].len() >= 5
+                            && token_sets[b].len() >= 5
+                            && sorted_u64_jaccard(&token_sets[a], &token_sets[b]) >= 0.60;
+                        let body_ok = !body_sigs[a].is_empty() && body_sigs[a] == body_sigs[b];
+                        if body_ok || emb_ok || tok_ok {
+                            union_keep_lower(&mut parent, a, b);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 2: Pairwise embedding (>= 0.88) and masked token Jaccard (>= 0.78) on remaining roots
+        let roots: Vec<usize> = (0..n).filter(|&i| find(&mut parent, i) == i).take(600).collect();
+        for ii in 0..roots.len() {
+            let i = roots[ii];
+            for &j in &roots[(ii + 1)..] {
+                if loaded[i].domain == loaded[j].domain || find(&mut parent, i) == find(&mut parent, j) {
+                    continue;
+                }
+                let emb_match = match (&loaded[i].embedding, &loaded[j].embedding) {
+                    (Some(ref ea), Some(ref eb)) => cosine_similarity(ea, eb) >= 0.88,
+                    _ => false,
+                };
+                let tok_match = !emb_match
+                    && token_sets[i].len() >= 8
+                    && token_sets[j].len() >= 8
+                    && sorted_u64_jaccard(&token_sets[i], &token_sets[j]) >= 0.78;
+                if emb_match || tok_match {
+                    union_keep_lower(&mut parent, i, j);
                 }
             }
         }
@@ -544,7 +728,7 @@ impl Db {
 
             struct Cand {
                 score: f32,
-                hit: SearchHit,
+                raw: RawPageRow,
             }
             let mut candidates: Vec<Cand> = Vec::new();
             {
@@ -552,7 +736,7 @@ impl Db {
                 let mut stmt = conn.prepare(
                     "SELECT p.id, p.url, p.domain, p.title, p.body_text, p.content_category, p.language,
                             p.published_at, p.crawled_at, p.mirrors_json, p.embedding_blob,
-                            d.safety_rating, d.is_up, d.last_seen_at, d.preview_description
+                            d.safety_rating, d.is_up, d.last_seen_at, d.preview_description, p.dup_group
                      FROM pages p
                      JOIN domains d ON d.host = p.domain",
                 )?;
@@ -572,6 +756,7 @@ impl Db {
                         r.get::<_, i64>(12)?,
                         r.get::<_, String>(13)?,
                         r.get::<_, Option<String>>(14)?,
+                        r.get::<_, Option<String>>(15)?,
                     ))
                 })?;
 
@@ -591,6 +776,7 @@ impl Db {
                         is_up,
                         last_seen,
                         preview_desc,
+                        dup_group,
                     ) = row?;
 
                     if let Some(c) = category {
@@ -615,22 +801,27 @@ impl Db {
 
                     let mirrors: Vec<MirrorLink> =
                         serde_json::from_str(&mirrors_json).unwrap_or_default();
+                    let body_head: String = body.chars().take(1200).collect();
+                    let snippet_html = highlight_terms(&body, &terms);
                     candidates.push(Cand {
                         score: sim,
-                        hit: SearchHit {
+                        raw: RawPageRow {
                             url,
                             domain: dom,
-                            title: redact(&title),
-                            snippet: highlight_terms(&body, &terms),
+                            title,
+                            body_head,
+                            dup_group,
                             content_category: cat,
                             language: lang,
                             published_at: pub_at,
                             crawled_at,
-                            safety_rating: public_label(Some(&rating)),
+                            mirrors,
+                            embedding: Some(doc_vec),
+                            safety_rating: rating,
                             is_up: is_up != 0,
                             last_seen_at: last_seen,
                             preview_description: preview_desc,
-                            mirrors,
+                            snippet_html,
                         },
                     });
                 }
@@ -641,27 +832,24 @@ impl Db {
                 let mut domain_idx: HashMap<String, usize> = HashMap::new();
                 let mut collapsed: Vec<Cand> = Vec::with_capacity(candidates.len());
                 for cand in candidates {
-                    if let Some(&idx) = domain_idx.get(&cand.hit.domain) {
-                        if is_homepage_url(&cand.hit.url, &cand.hit.domain)
-                            && !is_homepage_url(&collapsed[idx].hit.url, &collapsed[idx].hit.domain)
+                    if let Some(&idx) = domain_idx.get(&cand.raw.domain) {
+                        if is_homepage_url(&cand.raw.url, &cand.raw.domain)
+                            && !is_homepage_url(&collapsed[idx].raw.url, &collapsed[idx].raw.domain)
                             && (collapsed[idx].score - cand.score) <= 0.02
                         {
-                            collapsed[idx].hit = cand.hit;
+                            collapsed[idx].raw = cand.raw;
                         }
                     } else {
-                        domain_idx.insert(cand.hit.domain.clone(), collapsed.len());
+                        domain_idx.insert(cand.raw.domain.clone(), collapsed.len());
                         collapsed.push(cand);
                     }
                 }
                 candidates = collapsed;
             }
-            let total = candidates.len();
-            let results: Vec<SearchHit> = candidates
-                .into_iter()
-                .skip(offset)
-                .take(limit)
-                .map(|c| c.hit)
-                .collect();
+            let raws: Vec<RawPageRow> = candidates.into_iter().map(|c| c.raw).collect();
+            let deduped = finalize_search_hits(raws, true);
+            let total = deduped.len();
+            let results: Vec<SearchHit> = deduped.into_iter().skip(offset).take(limit).collect();
 
             return Ok(json!({
                 "query": q.unwrap_or(""),
@@ -678,7 +866,7 @@ impl Db {
                 let mut stmt = conn.prepare(
                     "SELECT p.id, p.url, p.domain, p.title, p.body_text, p.content_category, p.language,
                             p.published_at, p.crawled_at, p.mirrors_json, p.embedding_blob,
-                            d.safety_rating, d.is_up, d.last_seen_at, d.preview_description
+                            d.safety_rating, d.is_up, d.last_seen_at, d.preview_description, p.dup_group
                      FROM pages p
                      JOIN domains d ON d.host = p.domain",
                 )?;
@@ -686,12 +874,15 @@ impl Db {
                     let mirrors_json: String = r.get(9)?;
                     let emb_blob: Option<Vec<u8>> = r.get(10)?;
                     let body: String = r.get(4)?;
+                    let body_head: String = body.chars().take(1200).collect();
                     Ok((
                         r.get::<_, i64>(0)?,
                         RawPageRow {
                             url: r.get(1)?,
                             domain: r.get(2)?,
                             title: r.get(3)?,
+                            body_head,
+                            dup_group: r.get(15)?,
                             content_category: r.get(5)?,
                             language: r.get(6)?,
                             published_at: r.get(7)?,
@@ -736,8 +927,9 @@ impl Db {
 
             let mut selected: Vec<RawPageRow> = best_by_domain.into_values().map(|(_, r)| r).collect();
             selected.sort_by(|a, b| {
-                b.last_seen_at
-                    .cmp(&a.last_seen_at)
+                b.is_up
+                    .cmp(&a.is_up)
+                    .then_with(|| b.last_seen_at.cmp(&a.last_seen_at))
                     .then_with(|| a.url.cmp(&b.url))
             });
 
@@ -776,7 +968,8 @@ impl Db {
             let mut stmt = conn.prepare(
                 "SELECT p.url, p.domain, p.title, p.content_category, p.language,
                         p.published_at, p.crawled_at, p.mirrors_json, p.embedding_blob,
-                        d.safety_rating, d.is_up, d.last_seen_at, d.preview_description
+                        d.safety_rating, d.is_up, d.last_seen_at, d.preview_description,
+                        p.dup_group, substr(p.body_text, 1, 1200)
                  FROM pages p
                  JOIN domains d ON d.host = p.domain
                  WHERE p.id = ?1",
@@ -790,6 +983,8 @@ impl Db {
                             url: r.get(0)?,
                             domain: r.get(1)?,
                             title: r.get(2)?,
+                            body_head: r.get(14)?,
+                            dup_group: r.get(13)?,
                             content_category: r.get(3)?,
                             language: r.get(4)?,
                             published_at: r.get(5)?,
@@ -2388,5 +2583,74 @@ mod tests {
             .search_pages(&tantivy, Some("onionwiki"), None, None, 20, 0, true, true)
             .unwrap();
         assert_eq!(sem_home["total"].as_u64().unwrap(), 2);
+    }
+
+    #[test]
+    fn test_cross_domain_mirror_dedup_masks_onion_hosts_and_merges_clones() {
+        let db = Db::open_in_memory().unwrap();
+        let tantivy = TantivyStore::open_in_ram().unwrap();
+
+        let m1 = "mirroroneaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion";
+        let m2 = "mirrortwobbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.onion";
+        let distinct = "othernewsccccccccccccccccccccccccccccccccccccccccccccccc.onion";
+
+        let pages = vec![
+            (
+                format!("http://{m1}/"),
+                m1,
+                "Shadow Bazaar Official",
+                format!("Welcome to Shadow Bazaar. Bookmark our official link http://{m1}/ for escrow listings and vendor PGP verification."),
+            ),
+            (
+                format!("http://{m2}/"),
+                m2,
+                "Shadow Bazaar Official",
+                format!("Welcome to Shadow Bazaar. Bookmark our official link http://{m2}/ for escrow listings and vendor PGP verification. Mirror #2."),
+            ),
+            (
+                format!("http://{distinct}/"),
+                distinct,
+                "Independent Tech Gazette",
+                "Weekly cryptography updates, Linux kernel patches, and open-source security advisories.".to_string(),
+            ),
+        ];
+
+        for (url, dom, title, body) in pages {
+            let doc = db
+                .upsert_crawled_page(UpsertPageInput {
+                    url,
+                    domain: dom.to_string(),
+                    title: title.to_string(),
+                    body_text: body,
+                    content_category: "marketplace".to_string(),
+                    language: "en".to_string(),
+                    safety_rating: "unrated".to_string(),
+                    dup_group: None,
+                    mirrors: Vec::new(),
+                    keywords: vec!["shadow".to_string()],
+                    entities: Vec::new(),
+                    email_hashes: Vec::new(),
+                    prices: Vec::new(),
+                    discovery_status: "verified".to_string(),
+                })
+                .unwrap();
+            tantivy.upsert_batch(&[doc]).unwrap();
+        }
+
+        let browse = db
+            .search_pages(&tantivy, None, None, None, 20, 0, false, true)
+            .unwrap();
+        assert_eq!(browse["total"].as_u64().unwrap(), 2);
+
+        let kw = db
+            .search_pages(&tantivy, Some("Shadow Bazaar"), None, None, 20, 0, false, true)
+            .unwrap();
+        assert_eq!(kw["total"].as_u64().unwrap(), 1);
+        assert_eq!(kw["results"][0]["mirrors"].as_array().unwrap().len(), 1);
+
+        let sem = db
+            .search_pages(&tantivy, Some("Shadow Bazaar"), None, None, 20, 0, true, true)
+            .unwrap();
+        assert_eq!(sem["total"].as_u64().unwrap(), 1);
     }
 }

@@ -908,11 +908,20 @@
     if (r.mirrors && r.mirrors.length){
       // Same real content mirrored on other .onion addresses - shown as
       // a footnote on the canonical result rather than as separate cards.
-      mirrorsHtml = '<div class="result-mirrors">+ ' + r.mirrors.length +
-        ' mirror' + (r.mirrors.length === 1 ? '' : 's') + ': ' +
-        r.mirrors.map(function(m){
-          return '<a href="' + escapeHtml(m.url) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(m.domain) + '</a>';
-        }).join(', ') + '</div>';
+      var mirrorLink = function(m){
+        return '<a href="' + escapeHtml(m.url) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(m.domain) + '</a>';
+      };
+      if (r.mirrors.length <= 3){
+        mirrorsHtml = '<div class="result-mirrors">+ ' + r.mirrors.length +
+          ' mirror' + (r.mirrors.length === 1 ? '' : 's') + ': ' +
+          r.mirrors.map(mirrorLink).join(', ') + '</div>';
+      } else {
+        var headMirrors = r.mirrors.slice(0, 2).map(mirrorLink).join(', ');
+        var restMirrors = r.mirrors.slice(2).map(mirrorLink).join(', ');
+        mirrorsHtml = '<div class="result-mirrors">+ ' + r.mirrors.length + ' mirrors: ' +
+          headMirrors + ' <details style="display:inline"><summary style="display:inline; cursor:pointer; color:var(--accent-2); text-decoration:underline">(+' + (r.mirrors.length - 2) + ' more)</summary> ' +
+          restMirrors + '</details></div>';
+      }
     }
     if (r.preview_description){
       mirrorsHtml += '<div class="result-preview-desc">' + escapeHtml(r.preview_description) + '</div>';
